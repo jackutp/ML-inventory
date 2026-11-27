@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { Bell, CalendarDays, ChevronDown, Menu, Search, Snowflake } from 'lucide-react'
-import { alerts, formatLongDate } from '../data/mockData'
+import { formatLongDate } from '../lib/dates'
 import { useAuth } from '../context/AuthContext'
+import { useAlerts } from '../context/AlertsContext'
 import { isMockMode } from '../services/api'
 import { cn } from '../lib/utils'
 import { routeTitles } from './Sidebar'
 
-const recent = alerts.slice(0, 4)
-
 export default function Topbar({ onMenu }) {
   const location = useLocation()
   const { user } = useAuth()
+  const { alerts } = useAlerts()
+  const recent = alerts.slice(0, 4)
   const [open, setOpen] = useState(false)
   const [searchFocused, setSearchFocused] = useState(false)
   const popoverRef = useRef(null)

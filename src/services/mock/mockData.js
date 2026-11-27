@@ -8,54 +8,15 @@
  * GET /inventory/skus, POST /forecasting/predict, GET /orders/suggestions).
  */
 
-const DAY = 86_400_000
-const BASE_DATE = new Date()
+import { expiryStatus } from '../../config/domain'
+import { addDaysISO, todayLocal, weekdayOf } from '../../lib/dates'
 
-export const addDays = (days, base = BASE_DATE) =>
-  new Date(base.getTime() + days * DAY)
-
-export const toISODate = (date) => date.toISOString().slice(0, 10)
-
-export const formatDate = (value, options = {}) =>
-  new Intl.DateTimeFormat('es-PE', {
-    day: '2-digit',
-    month: 'short',
-    ...options,
-  }).format(new Date(value))
-
-export const formatLongDate = (value) =>
-  new Intl.DateTimeFormat('es-PE', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  }).format(new Date(value))
-
-export const formatSoles = (value, decimals = 2) =>
-  new Intl.NumberFormat('es-PE', {
-    style: 'currency',
-    currency: 'PEN',
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(value)
-
-export const formatNumber = (value, decimals = 0) =>
-  new Intl.NumberFormat('es-PE', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  }).format(value)
-
-export const todayISO = toISODate(BASE_DATE)
+// Fecha de referencia de los datos de demostración (día de calendario, zona del negocio).
+const TODAY = todayLocal()
 
 /* ------------------------------------------------------------------ */
 /* Catálogo y maestros                                                 */
 /* ------------------------------------------------------------------ */
-
-export const categories = [
-  { id: 'embutidos', name: 'Embutidos', color: '#0ea5e9', soft: 'bg-sky-50 text-sky-700 ring-sky-200' },
-  { id: 'lacteos', name: 'Lácteos', color: '#14b8a6', soft: 'bg-teal-50 text-teal-700 ring-teal-200' },
-  { id: 'carnes', name: 'Carnes frías', color: '#6366f1', soft: 'bg-indigo-50 text-indigo-700 ring-indigo-200' },
-]
 
 export const users = [
   {
@@ -91,35 +52,6 @@ export const users = [
     color: 'bg-indigo-600',
   },
 ]
-
-export const ROLE_PERMISSIONS = {
-  Administrador: ['*'],
-  'Jefe de Almacén': [
-    'dashboard',
-    'inventory:read',
-    'forecast:read',
-    'orders:read',
-    'orders:approve',
-    'alerts',
-    'audit:read',
-  ],
-  'Analista de Compras': [
-    'dashboard',
-    'inventory:read',
-    'inventory:write',
-    'forecast:read',
-    'forecast:run',
-    'orders:read',
-    'alerts',
-    'audit:read',
-  ],
-  'Operador de Cámara': [
-    'dashboard',
-    'inventory:read',
-    'inventory:write',
-    'alerts',
-  ],
-}
 
 /* ------------------------------------------------------------------ */
 /* SKUs                                                                */
@@ -294,7 +226,7 @@ const skuMap = new Map(skuSeed.map((item) => [item.sku, item]))
 
 export const lots = lotSeed.map(([sku, code, initial, current, expiryIn, location], index) => {
   const product = skuMap.get(sku)
-  const expiry = addDays(expiryIn)
+  const expiry = addDaysISO(TODAY, expiryIn)
   const daysLeft = expiryIn
   return {
     id: `LOT-${String(index + 1).padStart(3, '0')}`,
@@ -302,14 +234,14 @@ export const lots = lotSeed.map(([sku, code, initial, current, expiryIn, locatio
     product: product.name,
     category: product.category,
     code,
-    production: toISODate(addDays(-(28 - index))),
-    expiry: toISODate(expiry),
+    production: addDaysISO(TODAY, -(28 - index)),
+    expiry,
     daysLeft,
     initial,
     current,
     location,
     temperature: product.temperature,
-    status: daysLeft <= 7 ? 'critical' : daysLeft <= 14 ? 'warning' : 'ok',
+    status: expiryStatus(daysLeft),
     unit: product.unit,
   }
 })
@@ -333,10 +265,7 @@ export const skus = skuSeed.map((item, index) => {
   }
 })
 
-export const skuById = new Map(skus.map((item) => [item.sku, item]))
-
-export const categoryMeta = (name) =>
-  categories.find((category) => category.name === name) || categories[0]
+const skuById = new Map(skus.map((item) => [item.sku, item]))
 
 /* ------------------------------------------------------------------ */
 /* Series de demanda y pronóstico                                      */
@@ -347,7 +276,7 @@ const seededNoise = (seed) => {
   return value - Math.floor(value)
 }
 
-const isWeekend = (date) => [0, 6].includes(date.getDay())
+const isWeekend = (iso) => [0, 6].includes(weekdayOf(iso))
 
 const demandFor = (sku, date, index, horizonOffset = 0) => {
   const weekendFactor = isWeekend(date) ? 1.26 : 1
@@ -381,8 +310,8 @@ export const getForecast = (skuId, horizon = 14, historyDays = 14) => {
   const upper = []
 
   for (let i = historyDays - 1; i >= 0; i -= 1) {
-    const date = addDays(-i)
-    labels.push(toISODate(date))
+    const date = addDaysISO(TODAY, -i)
+    labels.push(date)
     actual.push(demandFor(sku, date, i + 3))
     forecast.push(null)
     lower.push(null)
@@ -390,9 +319,9 @@ export const getForecast = (skuId, horizon = 14, historyDays = 14) => {
   }
 
   for (let i = 1; i <= horizon; i += 1) {
-    const date = addDays(i)
+    const date = addDaysISO(TODAY, i)
     const value = demandFor(sku, date, i + 40, i)
-    labels.push(toISODate(date))
+    labels.push(date)
     actual.push(null)
     forecast.push(value)
     lower.push(Math.max(1, Math.round(value * 0.8)))
@@ -480,25 +409,6 @@ export const weeklyKpis = [
   { week: 'S-1', fillRate: 94.2, wasteCost: 12_480, stockout: 2.1 },
 ]
 
-export const categoryStock = categories.map((category) => {
-  const items = skus.filter((sku) => sku.category === category.name)
-  const units = items.reduce((sum, sku) => sum + sku.stock, 0)
-  const value = items.reduce((sum, sku) => sum + sku.stock * sku.cost, 0)
-  return { ...category, units, value, skus: items.length }
-})
-
-export const inventorySummary = {
-  lots: lots.length,
-  units: lots.reduce((sum, lot) => sum + lot.current, 0),
-  value: lots.reduce((sum, lot) => {
-    const sku = skuById.get(lot.sku)
-    return sum + lot.current * sku.cost
-  }, 0),
-  critical: lots.filter((lot) => lot.status === 'critical').length,
-  warning: lots.filter((lot) => lot.status === 'warning').length,
-  ok: lots.filter((lot) => lot.status === 'ok').length,
-}
-
 const daysOfCover = (sku) => Math.max(0, sku.stock / sku.avgDaily)
 
 export const recommendations = skus
@@ -522,17 +432,10 @@ export const recommendations = skus
       unitCost: sku.cost,
       total: Number((quantity * sku.cost).toFixed(2)),
       priority: coverage <= 3 ? 'alta' : coverage <= 6 ? 'media' : 'baja',
-      suggestedDate: toISODate(addDays(coverage <= 3 ? 0 : 1)),
+      suggestedDate: addDaysISO(TODAY, coverage <= 3 ? 0 : 1),
     }
   })
   .sort((a, b) => a.coverage - b.coverage)
-
-export const recommendationSummary = {
-  count: recommendations.length,
-  units: recommendations.reduce((sum, item) => sum + item.quantity, 0),
-  total: recommendations.reduce((sum, item) => sum + item.total, 0),
-  avgCsl: recommendations.reduce((sum, item) => sum + item.csl, 0) / (recommendations.length || 1),
-}
 
 export const alerts = [
   ...lots
@@ -564,25 +467,18 @@ export const alerts = [
       sku: sku.sku,
       lot: '—',
       detail: `Stock ${sku.stock} ${sku.unit} · ROP ${sku.reorderPoint} · cobertura ${sku.coverage} días`,
-      date: todayISO,
+      date: TODAY,
       location: 'Almacén frigorífico',
     })),
 ].sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1))
 
 /* ------------------------------------------------------------------ */
-/* Utilidades                                                          */
+/* Calidad del software (DEMO)                                         */
 /* ------------------------------------------------------------------ */
-
-export const expiryMeta = (daysLeft) => {
-  if (daysLeft <= 7) return { label: 'Crítico', tone: 'critical', color: '#ef4444' }
-  if (daysLeft <= 14) return { label: 'Por vencer', tone: 'warning', color: '#f59e0b' }
-  return { label: 'Óptimo', tone: 'ok', color: '#10b981' }
-}
-
-export const getSkuForecastPoint = (skuId, horizon = 7) => {
-  const { forecast } = getForecast(skuId, horizon)
-  const values = forecast.filter((value) => value !== null)
-  return values.reduce((sum, value) => sum + value, 0)
-}
-
-export const totalForecastUnits = getSkuForecastPoint('EMB-001', 14)
+/* Valores ilustrativos solo para el modo demo. En modo real la tarjeta
+   "Calidad del software" se oculta salvo que /audit devuelva `quality`. */
+export const qualityMetrics = [
+  { label: 'Cobertura backend · PyTest', value: 87, target: 85, tone: 'bg-brand-500' },
+  { label: 'Cobertura frontend · Jest', value: 86, target: 85, tone: 'bg-sky-500' },
+  { label: 'Vulnerabilidades críticas OWASP', value: 0, target: 0, tone: 'bg-emerald-500' },
+]

@@ -13,25 +13,35 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
-import {
-  formatDate,
-  formatSoles,
-  recommendations,
-  recommendationSummary,
-} from '../data/mockData'
-import { approveOrderSuggestions } from '../services/api'
+import { useResource } from '../hooks/useResource'
+import { formatDate } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatSoles } from '../lib/format'
+import { summarizeRecommendations } from '../lib/inventory'
+import { approveOrderSuggestions, fetchRecommendations } from '../services/api'
 import { cn, downloadCsv } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Card from '../components/ui/Card'
 import Modal from '../components/ui/Modal'
+import ResourceBoundary from '../components/ui/ResourceBoundary'
 
 const priorityTone = { alta: 'critical', media: 'warning', baja: 'neutral' }
 
 export default function Reposicion() {
+  const resource = useResource(fetchRecommendations)
+  return (
+    <ResourceBoundary resource={resource} label="Calculando sugerencias de reposición…">
+      {(recommendations) => <ReposicionView recommendations={recommendations} />}
+    </ResourceBoundary>
+  )
+}
+
+function ReposicionView({ recommendations }) {
   const { can } = useAuth()
   const { push } = useToast()
+  const recommendationSummary = useMemo(() => summarizeRecommendations(recommendations), [recommendations])
   const [selected, setSelected] = useState(() => new Set(recommendations.map((item) => item.id)))
   const [approved, setApproved] = useState(() => new Set())
   const [confirmOpen, setConfirmOpen] = useState(false)
@@ -75,7 +85,7 @@ export default function Reposicion() {
         'Reposición aprobada',
       )
     } catch (error) {
-      push(error.message || 'No se pudieron aprobar las órdenes.', 'error')
+      push(getErrorMessage(error, 'No se pudieron aprobar las órdenes.'), 'error')
     } finally {
       setLoading(false)
     }

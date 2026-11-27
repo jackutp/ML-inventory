@@ -1,9 +1,9 @@
 import { useMemo } from 'react'
 import { Bar } from 'react-chartjs-2'
-import { formatSoles, weeklyKpis } from '../../data/mockData'
+import { formatSoles } from '../../lib/format'
 import { tooltipStyle } from '../../lib/charts'
 
-export default function WeeklyTrendChart({ height = 260 }) {
+export default function WeeklyTrendChart({ data: weeklyKpis, height = 260 }) {
   const data = useMemo(
     () => ({
       labels: weeklyKpis.map((item) => item.week),
@@ -37,7 +37,7 @@ export default function WeeklyTrendChart({ height = 260 }) {
         },
       ],
     }),
-    [],
+    [weeklyKpis],
   )
 
   const options = useMemo(

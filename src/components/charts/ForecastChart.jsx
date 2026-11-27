@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { Line } from 'react-chartjs-2'
-import { formatDate } from '../../data/mockData'
+import { formatDate } from '../../lib/dates'
 import { tooltipStyle } from '../../lib/charts'
 
 const todayLinePlugin = {

@@ -16,8 +16,11 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
-import { formatNumber, inferenceLogs, modelComparison, serverStats } from '../data/mockData'
-import { retrainModel } from '../services/api'
+import { useResource } from '../hooks/useResource'
+import { formatTime } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatNumber } from '../lib/format'
+import { fetchAudit, retrainModel } from '../services/api'
 import { cn, downloadCsv } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
@@ -25,23 +28,33 @@ import Badge from '../components/ui/Badge'
 import Card from '../components/ui/Card'
 import Modal from '../components/ui/Modal'
 import WapeChart from '../components/charts/WapeChart'
+import ResourceBoundary from '../components/ui/ResourceBoundary'
 
-const quality = [
-  { label: 'Cobertura backend · PyTest', value: 87, target: 85, tone: 'bg-brand-500' },
-  { label: 'Cobertura frontend · Jest', value: 86, target: 85, tone: 'bg-sky-500' },
-  { label: 'Vulnerabilidades críticas OWASP', value: 0, target: 0, tone: 'bg-emerald-500' },
-]
+// Umbral de desviación (WAPE %) a partir del cual se recomienda reentrenar.
+const WAPE_THRESHOLD = 12
 
 export default function Auditoria() {
+  const resource = useResource(fetchAudit)
+  return (
+    <ResourceBoundary resource={resource} label="Cargando auditoría del modelo…">
+      {(audit) => <AuditoriaView audit={audit} />}
+    </ResourceBoundary>
+  )
+}
+
+function AuditoriaView({ audit }) {
+  const { serverStats, model, forecastHistory, quality } = audit
+  const modelComparison = model.comparison
+  const currentWape = forecastHistory.length ? forecastHistory[forecastHistory.length - 1].wape : null
   const { user } = useAuth()
   const { push } = useToast()
-  const [logs, setLogs] = useState(inferenceLogs)
-  const [version, setVersion] = useState(serverStats.modelVersion)
-  const [lastTraining, setLastTraining] = useState(serverStats.lastTraining)
+  const [logs, setLogs] = useState(audit.inferenceLogs)
+  const [version, setVersion] = useState(model.version)
+  const [lastTraining, setLastTraining] = useState(model.lastTraining)
   const [loading, setLoading] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  const bestWape = useMemo(() => Math.min(...modelComparison.map((model) => model.wape)), [])
+  const bestWape = useMemo(() => Math.min(...modelComparison.map((item) => item.wape)), [modelComparison])
   const isAdmin = user?.role === 'Administrador'
 
   const runRetrain = async () => {
@@ -49,7 +62,7 @@ export default function Auditoria() {
     try {
       const result = await retrainModel()
       setVersion(result.version)
-      setLastTraining('Hoy · ' + new Date().toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }))
+      setLastTraining(`Hoy · ${formatTime(new Date())}`)
       setLogs((current) => [
         {
           id: `INF-${1100 + current.length}`,
@@ -68,7 +81,7 @@ export default function Auditoria() {
         'Reentrenamiento completado',
       )
     } catch (error) {
-      push(error.message || 'No se pudo reentrenar el modelo.', 'error')
+      push(getErrorMessage(error, 'No se pudo reentrenar el modelo.'), 'error')
     } finally {
       setLoading(false)
     }
@@ -247,10 +260,10 @@ export default function Auditoria() {
             <div className="mt-4 space-y-2.5 text-[11px]">
               {[
                 ['Versión', version],
-                ['Algoritmo', 'XGBoost Regressor'],
+                ['Algoritmo', model.algorithm ?? '—'],
                 ['Entrenamiento', lastTraining],
-                ['Filas del dataset', `${formatNumber(serverStats.datasetRows)} líneas`],
-                ['Partición', '70 / 15 / 15 temporal'],
+                ['Filas del dataset', `${formatNumber(model.datasetRows)} líneas`],
+                ['Partición', model.split ?? '—'],
               ].map(([label, value]) => (
                 <div key={label} className="flex items-center justify-between gap-3 border-b border-slate-100 pb-2 last:border-0 last:pb-0">
                   <span className="text-ink-400">{label}</span>
@@ -259,18 +272,28 @@ export default function Auditoria() {
               ))}
             </div>
 
-            <div className="mt-4 rounded-xl bg-slate-50 p-3">
-              <div className="flex items-center justify-between text-[10px]">
-                <span className="font-semibold text-ink-500">WAPE actual vs. umbral 12 %</span>
-                <span className="font-bold text-brand-700">8,4 %</span>
+            {currentWape !== null && (
+              <div className="mt-4 rounded-xl bg-slate-50 p-3">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="font-semibold text-ink-500">WAPE actual vs. umbral {WAPE_THRESHOLD} %</span>
+                  <span className="font-bold text-brand-700">{formatNumber(currentWape, 1)} %</span>
+                </div>
+                <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-brand-500 to-emerald-400"
+                    style={{ width: `${Math.min(100, (currentWape / WAPE_THRESHOLD) * 100)}%` }}
+                  />
+                </div>
+                <p className="mt-1.5 text-[10px] text-ink-400">
+                  {currentWape < WAPE_THRESHOLD
+                    ? `Margen de ${formatNumber(WAPE_THRESHOLD - currentWape, 1)} puntos antes del reentrenamiento automático.`
+                    : 'Por encima del umbral: se recomienda reentrenar el modelo.'}
+                </p>
               </div>
-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
-                <div className="h-full rounded-full bg-gradient-to-r from-brand-500 to-emerald-400" style={{ width: '70%' }} />
-              </div>
-              <p className="mt-1.5 text-[10px] text-ink-400">Margen de 3,6 puntos antes del reentrenamiento automático.</p>
-            </div>
+            )}
           </Card>
 
+          {quality?.length > 0 && (
           <Card className="p-5">
             <h2 className="text-sm font-bold text-ink-950">Calidad del software</h2>
             <div className="mt-4 space-y-3.5">
@@ -289,11 +312,14 @@ export default function Auditoria() {
                 </div>
               ))}
             </div>
-            <div className="mt-4 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] leading-relaxed text-emerald-800">
-              <ShieldCheck size={15} className="mt-0.5 shrink-0" />
-              Sin vulnerabilidades críticas abiertas según OWASP API Security Top 10.
-            </div>
+            {quality.find((item) => item.label.includes('OWASP'))?.value === 0 && (
+              <div className="mt-4 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] leading-relaxed text-emerald-800">
+                <ShieldCheck size={15} className="mt-0.5 shrink-0" />
+                Sin vulnerabilidades críticas abiertas según OWASP API Security Top 10.
+              </div>
+            )}
           </Card>
+          )}
         </div>
       </div>
 
@@ -306,13 +332,15 @@ export default function Auditoria() {
                 Seguimiento del error real a 2 semanas contra las ventas registradas.
               </p>
             </div>
-            <Badge tone="success">
-              <CheckCircle2 size={12} />
-              Bajo el umbral
-            </Badge>
+            {currentWape !== null && (
+              <Badge tone={currentWape < WAPE_THRESHOLD ? 'success' : 'warning'}>
+                <CheckCircle2 size={12} />
+                {currentWape < WAPE_THRESHOLD ? 'Bajo el umbral' : 'Sobre el umbral'}
+              </Badge>
+            )}
           </div>
           <div className="mt-4">
-            <WapeChart height={270} />
+            <WapeChart data={forecastHistory} height={270} />
           </div>
         </Card>
 
@@ -480,7 +508,7 @@ export default function Auditoria() {
             </div>
             <div className="rounded-xl border border-slate-100 p-3">
               <p className="text-[10px] uppercase tracking-wide text-ink-400">Registros disponibles</p>
-              <p className="mt-1 font-semibold text-ink-800">{formatNumber(serverStats.datasetRows)}</p>
+              <p className="mt-1 font-semibold text-ink-800">{formatNumber(model.datasetRows)}</p>
             </div>
           </div>
           <div className="flex items-center gap-2 rounded-xl bg-slate-50 p-3 text-[10px] text-ink-500">

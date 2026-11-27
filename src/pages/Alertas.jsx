@@ -14,21 +14,22 @@ import {
   ShoppingCart,
   TriangleAlert,
 } from 'lucide-react'
+import { useAlerts } from '../context/AlertsContext'
+import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
-import {
-  alerts,
-  formatDate,
-  formatNumber,
-  formatSoles,
-  recommendationSummary,
-  todayISO,
-} from '../data/mockData'
+import { useResource } from '../hooks/useResource'
+import { formatDate, todayLocal } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatNumber, formatSoles } from '../lib/format'
+import { summarizeRecommendations } from '../lib/inventory'
+import { fetchRecommendations } from '../services/api'
 import { cn, downloadCsv } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Card from '../components/ui/Card'
 import Modal from '../components/ui/Modal'
+import { PageError, PageLoading } from '../components/ui/ResourceBoundary'
 
 const severityStyle = {
   critical: {
@@ -58,13 +59,30 @@ const filterTabs = [
 ]
 
 export default function Alertas() {
+  const { alerts, ready, error, reload } = useAlerts()
+  if (!ready) {
+    return error ? <PageError error={error} onRetry={reload} /> : <PageLoading label="Cargando alertas…" />
+  }
+  return <AlertasView alerts={alerts} />
+}
+
+function AlertasView({ alerts }) {
   const { push } = useToast()
+  const { can } = useAuth()
+  const { resolve: resolveAlert } = useAlerts()
+  // El resumen de reposición solo se pide si el rol puede ver órdenes.
+  const orders = useResource(fetchRecommendations, [], { enabled: can('orders:read') })
+  const recommendationSummary = useMemo(
+    () => (orders.data ? summarizeRecommendations(orders.data) : null),
+    [orders.data],
+  )
   const [tab, setTab] = useState('all')
-  const [resolved, setResolved] = useState(() => new Set())
+  const [resolvedCount, setResolvedCount] = useState(0)
   const [configOpen, setConfigOpen] = useState(false)
   const [thresholds, setThresholds] = useState({ critical: 7, warning: 14, csl: 60 })
 
-  const active = alerts.filter((alert) => !resolved.has(alert.id))
+  // La lista del servidor ya excluye las alertas resueltas.
+  const active = alerts
 
   const counts = useMemo(
     () => ({
@@ -84,14 +102,19 @@ export default function Alertas() {
     return active
   }, [active, tab])
 
-  const resolve = (alert) => {
-    setResolved((current) => new Set([...current, alert.id]))
-    push(`${alert.product} marcado como atendido.`, 'success', 'Alerta resuelta')
+  const resolve = async (alert) => {
+    try {
+      await resolveAlert(alert.id)
+      setResolvedCount((count) => count + 1)
+      push(`${alert.product} marcado como atendido.`, 'success', 'Alerta resuelta')
+    } catch (error) {
+      push(getErrorMessage(error, 'No se pudo resolver la alerta.'), 'error')
+    }
   }
 
   const exportAlerts = () => {
     downloadCsv(
-      `alertas-${todayISO}.csv`,
+      `alertas-${todayLocal()}.csv`,
       active.map((alert) => [
         alert.id,
         alert.type,
@@ -254,8 +277,8 @@ export default function Alertas() {
                 </span>
                 <p className="text-sm font-bold text-ink-800">Sin alertas en esta categoría</p>
                 <p className="mt-1 text-xs text-ink-500">
-                  {resolved.size > 0
-                    ? `Has atendido ${resolved.size} alertas. El almacén se mantiene bajo control.`
+                  {resolvedCount > 0
+                    ? `Has atendido ${resolvedCount} alertas. El almacén se mantiene bajo control.`
                     : 'El almacén se mantiene bajo control.'}
                 </p>
               </Card>
@@ -301,9 +324,9 @@ export default function Alertas() {
               {[
                 { label: 'Vencimiento', value: counts.expiring, tone: 'bg-rose-500' },
                 { label: 'Stock bajo', value: counts.stock, tone: 'bg-amber-400' },
-                { label: 'Atendidas', value: resolved.size, tone: 'bg-emerald-500' },
+                { label: 'Atendidas', value: resolvedCount, tone: 'bg-emerald-500' },
               ].map((item) => {
-                const total = Math.max(1, counts.expiring + counts.stock + resolved.size)
+                const total = Math.max(1, counts.expiring + counts.stock + resolvedCount)
                 return (
                   <div key={item.label}>
                     <div className="flex items-center justify-between text-[11px]">
@@ -319,6 +342,7 @@ export default function Alertas() {
             </div>
           </Card>
 
+          {recommendationSummary && (
           <div className="rounded-2xl border border-brand-200 bg-gradient-to-br from-brand-950 to-teal-900 p-5 text-white shadow-lift">
             <div className="flex items-center gap-2">
               <ShoppingCart size={16} className="text-brand-300" />
@@ -336,6 +360,7 @@ export default function Alertas() {
               <ArrowRight size={13} />
             </Link>
           </div>
+          )}
         </div>
       </div>
 

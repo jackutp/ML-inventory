@@ -16,20 +16,12 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
-import {
-  addDays,
-  categories,
-  categoryMeta,
-  expiryMeta,
-  formatDate,
-  formatNumber,
-  formatSoles,
-  lots,
-  skuById,
-  skus,
-  toISODate,
-  todayISO,
-} from '../data/mockData'
+import { categories, categoryMeta, expiryMeta } from '../config/domain'
+import { useResource } from '../hooks/useResource'
+import { addDaysISO, daysUntil, formatDate, isValidISODate, todayLocal } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatNumber, formatSoles } from '../lib/format'
+import { createLot, fetchInventory } from '../services/api'
 import { cn, downloadCsv } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
@@ -37,15 +29,20 @@ import Badge from '../components/ui/Badge'
 import Card from '../components/ui/Card'
 import Modal from '../components/ui/Modal'
 import ExpiryBadge from '../components/ui/ExpiryBadge'
+import EmptyState from '../components/ui/EmptyState'
+import ResourceBoundary from '../components/ui/ResourceBoundary'
 
-const initialForm = {
-  sku: 'EMB-001',
-  code: '',
-  production: todayISO,
-  expiry: toISODate(addDays(15)),
-  quantity: '',
-  location: 'Cámara A · Rack 1',
-  temperature: '-2.0',
+const makeInitialForm = (skus) => {
+  const today = todayLocal()
+  return {
+    sku: skus[0]?.sku ?? '',
+    code: '',
+    production: today,
+    expiry: addDaysISO(today, 15),
+    quantity: '',
+    location: 'Cámara A · Rack 1',
+    temperature: '-2.0',
+  }
 }
 
 const locations = [
@@ -68,6 +65,27 @@ const statusOptions = [
 ]
 
 export default function Inventario() {
+  const inventory = useResource(fetchInventory)
+  return (
+    <ResourceBoundary resource={inventory} label="Cargando inventario…">
+      {({ skus, lots }) =>
+        skus.length ? (
+          <InventarioView skus={skus} lots={lots} />
+        ) : (
+          <Card>
+            <EmptyState
+              icon={Boxes}
+              title="El catálogo de SKU está vacío"
+              description="Registra productos en el catálogo para poder ingresar lotes."
+            />
+          </Card>
+        )
+      }
+    </ResourceBoundary>
+  )
+}
+
+function InventarioView({ skus, lots }) {
   const { can } = useAuth()
   const { push } = useToast()
   const [lotList, setLotList] = useState(lots)
@@ -76,8 +94,10 @@ export default function Inventario() {
   const [status, setStatus] = useState('all')
   const [registerOpen, setRegisterOpen] = useState(false)
   const [detail, setDetail] = useState(null)
-  const [form, setForm] = useState(initialForm)
+  const [form, setForm] = useState(() => makeInitialForm(skus))
   const [formError, setFormError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const skuById = useMemo(() => new Map(skus.map((item) => [item.sku, item])), [skus])
 
   const summary = useMemo(() => {
     const units = lotList.reduce((sum, lot) => sum + lot.current, 0)
@@ -116,51 +136,67 @@ export default function Inventario() {
     setFormError('')
   }
 
-  const handleRegister = (event) => {
+  const handleRegister = async (event) => {
     event.preventDefault()
-    if (!form.code.trim()) {
+
+    const code = form.code.trim().toUpperCase()
+    const quantity = Number(form.quantity)
+    const temperature = Number(form.temperature)
+
+    if (!code) {
       setFormError('Ingresa el código de lote para mantener la trazabilidad.')
       return
     }
-    if (!form.quantity || Number(form.quantity) <= 0) {
-      setFormError('La cantidad inicial debe ser mayor a cero.')
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      setFormError('La cantidad inicial debe ser un número entero mayor a cero.')
       return
     }
-    if (new Date(form.expiry) <= new Date(form.production)) {
+    if (!isValidISODate(form.production) || !isValidISODate(form.expiry)) {
+      setFormError('Ingresa fechas de producción y vencimiento válidas.')
+      return
+    }
+    if (form.production > todayLocal()) {
+      setFormError('La fecha de producción no puede ser futura.')
+      return
+    }
+    if (form.expiry <= form.production) {
       setFormError('La fecha de vencimiento debe ser posterior a la de producción.')
       return
     }
-
-    const daysLeft = Math.ceil(
-      (new Date(`${form.expiry}T00:00:00`) - new Date(`${todayISO}T00:00:00`)) / 86_400_000,
-    )
-
-    const newLot = {
-      id: `LOT-${String(lotList.length + 1).padStart(3, '0')}-N`,
-      sku: form.sku,
-      product: selectedSku.name,
-      category: selectedSku.category,
-      code: form.code.trim().toUpperCase(),
-      production: form.production,
-      expiry: form.expiry,
-      daysLeft,
-      initial: Number(form.quantity),
-      current: Number(form.quantity),
-      location: form.location,
-      temperature: Number(form.temperature),
-      status: daysLeft <= 7 ? 'critical' : daysLeft <= 14 ? 'warning' : 'ok',
-      unit: selectedSku.unit,
+    if (daysUntil(form.expiry) <= 0) {
+      setFormError('El lote ya está vencido y no puede ingresar como stock disponible.')
+      return
+    }
+    if (form.temperature === '' || !Number.isFinite(temperature)) {
+      setFormError('Ingresa una temperatura de cámara válida.')
+      return
     }
 
-    setLotList((current) => [newLot, ...current])
-    setRegisterOpen(false)
-    setForm(initialForm)
-    push(`${newLot.product} · lote ${newLot.code} registrado correctamente.`, 'success', 'Lote ingresado')
+    setSubmitting(true)
+    try {
+      const created = await createLot({
+        sku: form.sku,
+        code,
+        production: form.production,
+        expiry: form.expiry,
+        quantity,
+        location: form.location,
+        temperature,
+      })
+      setLotList((current) => [created, ...current])
+      setRegisterOpen(false)
+      setForm(makeInitialForm(skus))
+      push(`${created.product} · lote ${created.code} registrado correctamente.`, 'success', 'Lote ingresado')
+    } catch (error) {
+      setFormError(getErrorMessage(error, 'No se pudo registrar el lote.'))
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   const handleExport = () => {
     downloadCsv(
-      `inventario-lotes-${todayISO}.csv`,
+      `inventario-lotes-${todayLocal()}.csv`,
       filtered.map((lot) => [
         lot.sku,
         lot.product,
@@ -403,7 +439,7 @@ export default function Inventario() {
             <Button variant="secondary" onClick={() => setRegisterOpen(false)}>
               Cancelar
             </Button>
-            <Button type="submit" form="lot-form">
+            <Button type="submit" form="lot-form" loading={submitting}>
               <Plus size={15} />
               Registrar lote
             </Button>

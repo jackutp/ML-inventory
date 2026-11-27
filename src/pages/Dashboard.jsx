@@ -13,20 +13,22 @@ import {
   Target,
   TrendingDown,
   TrendingUp,
+  TriangleAlert,
   Warehouse,
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
+import { useResource } from '../hooks/useResource'
+import { currentHour, formatDate, formatTime } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatNumber, formatSoles } from '../lib/format'
+import { buildCategoryStock, summarizeRecommendations } from '../lib/inventory'
 import {
-  dashboardKpis,
-  formatDate,
-  formatNumber,
-  formatSoles,
-  getForecast,
-  lots,
-  recommendations,
-  recommendationSummary,
-  skus,
-} from '../data/mockData'
+  fetchDashboard,
+  fetchForecast,
+  fetchInventory,
+  fetchModelInfo,
+  fetchRecommendations,
+} from '../services/api'
 import { cn } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
@@ -37,10 +39,12 @@ import ExpiryBadge from '../components/ui/ExpiryBadge'
 import ForecastChart from '../components/charts/ForecastChart'
 import WeeklyTrendChart from '../components/charts/WeeklyTrendChart'
 import CategoryDonut from '../components/charts/CategoryDonut'
+import EmptyState from '../components/ui/EmptyState'
+import ResourceBoundary from '../components/ui/ResourceBoundary'
 
 const priorityTone = { alta: 'critical', media: 'warning', baja: 'neutral' }
 
-const kpiCards = [
+const buildKpiCards = (dashboardKpis) => [
   {
     key: 'fillRate',
     label: 'Fill Rate',
@@ -109,14 +113,36 @@ const kpiCards = [
 ]
 
 export default function Dashboard() {
+  const summary = useResource(fetchDashboard)
+  const inventory = useResource(fetchInventory)
+  return (
+    <ResourceBoundary resources={[summary, inventory]} label="Cargando panel general…">
+      {(dashboard, { skus, lots }) => <DashboardView dashboard={dashboard} skus={skus} lots={lots} />}
+    </ResourceBoundary>
+  )
+}
+
+function DashboardView({ dashboard, skus, lots }) {
   const { user, can } = useAuth()
   const navigate = useNavigate()
-  const [activeSku, setActiveSku] = useState('EMB-001')
+  const [activeSku, setActiveSku] = useState(skus[0]?.sku ?? '')
 
-  const forecast = useMemo(() => getForecast(activeSku, 14), [activeSku])
+  // Datos secundarios: no bloquean el panel y respetan los permisos del rol.
+  const canForecast = can('forecast:read')
+  const forecastRes = useResource(() => fetchForecast(activeSku, 14), [activeSku], {
+    enabled: canForecast && Boolean(activeSku),
+  })
+  const modelRes = useResource(fetchModelInfo, [], { enabled: canForecast })
+  const ordersRes = useResource(fetchRecommendations, [], { enabled: can('orders:read') })
+
+  const forecast = forecastRes.data
+  const recommendations = ordersRes.data ?? []
+  const recommendationSummary = useMemo(() => summarizeRecommendations(recommendations), [recommendations])
+  const kpiCards = useMemo(() => buildKpiCards(dashboard.kpis), [dashboard.kpis])
+  const categoryStock = useMemo(() => buildCategoryStock(skus), [skus])
   const criticalLots = lots.filter((lot) => lot.status === 'critical')
   const preview = recommendations.slice(0, 5)
-  const hour = new Date().getHours()
+  const hour = currentHour()
   const greeting = hour < 12 ? 'Buenos días' : hour < 19 ? 'Buenas tardes' : 'Buenas noches'
 
   return (
@@ -129,7 +155,7 @@ export default function Dashboard() {
           <>
             <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] font-semibold text-ink-500 shadow-sm">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              Actualizado hace 12 min
+              Actualizado {formatTime(dashboard.updatedAt)}
             </span>
             <Button
               as={Link}
@@ -209,19 +235,50 @@ export default function Dashboard() {
             </div>
           </div>
 
-          <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px]">
-            <span className="font-semibold text-ink-700">{forecast.sku.name}</span>
-            <span className="text-ink-400">WAPE {forecast.metrics.wape} %</span>
-            <span className="text-ink-400">MAE {forecast.metrics.mae} unid.</span>
-            <span className="text-ink-400">R² {forecast.metrics.r2}</span>
-            <Badge tone="success" dot className="ml-auto">
-              XGBoost v1.4.2
-            </Badge>
-          </div>
+          {forecast ? (
+            <>
+              <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px]">
+                <span className="font-semibold text-ink-700">{forecast.sku.name}</span>
+                <span className="text-ink-400">WAPE {forecast.metrics.wape} %</span>
+                <span className="text-ink-400">MAE {forecast.metrics.mae} unid.</span>
+                <span className="text-ink-400">R² {forecast.metrics.r2}</span>
+                {modelRes.data && (
+                  <Badge tone="success" dot className="ml-auto">
+                    {modelRes.data.version}
+                  </Badge>
+                )}
+              </div>
 
-          <div className="mt-2">
-            <ForecastChart forecast={forecast} height={296} />
-          </div>
+              <div className={cn('mt-2 transition-opacity', forecastRes.loading && 'opacity-50')}>
+                <ForecastChart forecast={forecast} height={296} />
+              </div>
+            </>
+          ) : (
+            <div className="mt-4">
+              {!canForecast ? (
+                <EmptyState
+                  icon={TrendingUp}
+                  title="Pronósticos no disponibles para tu rol"
+                  description="Consulta con un administrador si necesitas acceso a las proyecciones de demanda."
+                />
+              ) : forecastRes.error ? (
+                <EmptyState
+                  icon={TriangleAlert}
+                  title="No se pudo cargar el pronóstico"
+                  description={getErrorMessage(forecastRes.error)}
+                  action={
+                    <Button size="sm" variant="secondary" onClick={forecastRes.reload}>
+                      Reintentar
+                    </Button>
+                  }
+                />
+              ) : (
+                <div role="status" className="grid h-[300px] place-items-center text-xs font-semibold text-ink-400">
+                  Calculando pronóstico…
+                </div>
+              )}
+            </div>
+          )}
         </Card>
 
         <Card className="flex flex-col p-5 xl:col-span-4">
@@ -278,7 +335,7 @@ export default function Dashboard() {
             </Badge>
           </div>
           <div className="mt-4">
-            <WeeklyTrendChart height={256} />
+            <WeeklyTrendChart data={dashboard.weeklyKpis} height={256} />
           </div>
         </Card>
 
@@ -291,7 +348,7 @@ export default function Dashboard() {
             <Boxes size={18} className="text-ink-300" />
           </div>
           <div className="mt-3">
-            <CategoryDonut height={198} />
+            <CategoryDonut data={categoryStock} height={198} />
           </div>
           <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs">
             <span className="text-ink-500">Valorizado a costo</span>
@@ -311,10 +368,16 @@ export default function Dashboard() {
             <Sparkles size={21} />
           </span>
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-bold">La política asimétrica está funcionando</p>
+            <p className="text-sm font-bold">
+              {dashboard.kpis.wasteCost.delta < 0 && dashboard.kpis.fillRate.value >= dashboard.kpis.fillRate.target
+                ? 'Mermas a la baja con nivel de servicio en meta'
+                : 'Revisa el equilibrio entre mermas y nivel de servicio'}
+            </p>
             <p className="mt-1 text-xs leading-relaxed text-white/60">
-              El costo de mermas se redujo <strong className="text-brand-200">18,4 %</strong> frente al método
-              estático, mientras el Fill Rate subió a <strong className="text-brand-200">94,2 %</strong>. Mantén la
+              El costo de mermas varió{' '}
+              <strong className="text-brand-200">{formatNumber(dashboard.kpis.wasteCost.delta, 1)} %</strong> respecto
+              al periodo anterior y el Fill Rate se ubica en{' '}
+              <strong className="text-brand-200">{formatNumber(dashboard.kpis.fillRate.value, 1)} %</strong>. Mantén la
               revisión semanal de ROP y stock de seguridad.
             </p>
           </div>
@@ -325,7 +388,7 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {can('orders:read') && (
+      {can('orders:read') && ordersRes.data && (
         <Card className="overflow-hidden">
           <div className="flex flex-col gap-3 border-b border-slate-100 p-5 sm:flex-row sm:items-center sm:justify-between">
           <div>

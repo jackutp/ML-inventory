@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
-import { alerts } from '../data/mockData'
+import { useAlerts } from '../context/AlertsContext'
 import { cn } from '../lib/utils'
 
 export const navigation = [
@@ -34,10 +34,10 @@ export const routeTitles = {
   '/auditoria': { title: 'Auditoría del modelo', sub: 'Métricas fuera de muestra y MLOps' },
 }
 
-const criticalAlerts = alerts.filter((alert) => alert.severity === 'critical')
-
 export default function Sidebar({ open, onClose }) {
   const { user, logout, can } = useAuth()
+  const { alerts } = useAlerts()
+  const criticalAlerts = useMemo(() => alerts.filter((alert) => alert.severity === 'critical'), [alerts])
   const navigate = useNavigate()
   const location = useLocation()
   const [notificationsOpen, setNotificationsOpen] = useState(false)

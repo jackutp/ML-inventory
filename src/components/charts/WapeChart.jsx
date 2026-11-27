@@ -1,9 +1,8 @@
 import { useMemo } from 'react'
 import { Line } from 'react-chartjs-2'
-import { forecastHistory } from '../../data/mockData'
 import { tooltipStyle } from '../../lib/charts'
 
-export default function WapeChart({ height = 250, threshold = 12 }) {
+export default function WapeChart({ data: forecastHistory, height = 250, threshold = 12 }) {
   const data = useMemo(
     () => ({
       labels: forecastHistory.map((item) => item.week),
@@ -41,7 +40,7 @@ export default function WapeChart({ height = 250, threshold = 12 }) {
         },
       ],
     }),
-    [threshold],
+    [forecastHistory, threshold],
   )
 
   const options = useMemo(

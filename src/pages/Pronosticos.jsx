@@ -16,21 +16,19 @@ import {
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
-import {
-  formatDate,
-  formatNumber,
-  getForecast,
-  modelComparison,
-  serverStats,
-  skus,
-} from '../data/mockData'
-import { fetchForecast } from '../services/api'
+import { useResource } from '../hooks/useResource'
+import { formatDate, formatTime } from '../lib/dates'
+import { getErrorMessage } from '../lib/errors'
+import { formatNumber } from '../lib/format'
+import { fetchForecast, fetchInventory, fetchModelInfo } from '../services/api'
 import { cn, downloadCsv } from '../lib/utils'
 import PageHeader from '../components/ui/PageHeader'
 import Button from '../components/ui/Button'
 import Badge from '../components/ui/Badge'
 import Card from '../components/ui/Card'
 import ForecastChart from '../components/charts/ForecastChart'
+import EmptyState from '../components/ui/EmptyState'
+import ResourceBoundary, { PageError, PageLoading } from '../components/ui/ResourceBoundary'
 
 const metricCards = [
   { key: 'wape', label: 'WAPE', suffix: '%', icon: Gauge, tone: 'bg-brand-50 text-brand-600', hint: 'Meta < 10 %' },
@@ -49,22 +47,51 @@ const features = [
 ]
 
 export default function Pronosticos() {
+  const inventory = useResource(fetchInventory)
+  const modelInfo = useResource(fetchModelInfo)
+  return (
+    <ResourceBoundary resources={[inventory, modelInfo]} label="Cargando catálogo y modelo…">
+      {({ skus }, model) =>
+        skus.length ? (
+          <PronosticosView skus={skus} model={model} />
+        ) : (
+          <Card>
+            <EmptyState
+              icon={TrendingUp}
+              title="No hay SKU para proyectar"
+              description="El catálogo está vacío. Registra productos para generar pronósticos."
+            />
+          </Card>
+        )
+      }
+    </ResourceBoundary>
+  )
+}
+
+function PronosticosView({ skus, model }) {
   const { can } = useAuth()
   const { push } = useToast()
-  const [skuId, setSkuId] = useState('EMB-001')
+  const modelComparison = model.comparison
+  const [skuId, setSkuId] = useState(skus[0].sku)
   const [horizon, setHorizon] = useState(14)
-  const [forecast, setForecast] = useState(() => getForecast('EMB-001', 14))
-  const [loading, setLoading] = useState(false)
-  const [lastRun, setLastRun] = useState(new Date())
+  const [forecast, setForecast] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(null)
+  const [lastRun, setLastRun] = useState(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let active = true
     setLoading(true)
+    setLoadError(null)
     fetchForecast(skuId, horizon)
       .then((data) => {
         if (!active) return
         setForecast(data)
         setLastRun(new Date())
+      })
+      .catch((error) => {
+        if (active) setLoadError(error)
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -72,24 +99,25 @@ export default function Pronosticos() {
     return () => {
       active = false
     }
-  }, [skuId, horizon])
+  }, [skuId, horizon, attempt])
 
+  // La proyección se deriva de los propios datos (posiciones con pronóstico), no
+  // del `horizon` del estado: así nunca se desfasa mientras llega una respuesta.
   const projection = useMemo(() => {
-    const start = forecast.labels.length - horizon
-    return forecast.labels.slice(start).map((label, index) => {
-      const position = start + index
-      const value = forecast.forecast[position]
-      return {
+    if (!forecast) return []
+    return forecast.labels
+      .map((label, index) => ({
         date: label,
-        value,
-        lower: forecast.lower[position],
-        upper: forecast.upper[position],
-      }
-    })
-  }, [forecast, horizon])
+        value: forecast.forecast[index],
+        lower: forecast.lower[index],
+        upper: forecast.upper[index],
+      }))
+      .filter((item) => item.value !== null && item.value !== undefined)
+  }, [forecast])
 
+  const projectedDays = projection.length
   const totalProjected = projection.reduce((sum, item) => sum + (item.value || 0), 0)
-  const averageProjected = totalProjected / (projection.length || 1)
+  const averageProjected = totalProjected / (projectedDays || 1)
 
   const runForecast = async () => {
     setLoading(true)
@@ -103,7 +131,7 @@ export default function Pronosticos() {
         'Inferencia completada',
       )
     } catch (error) {
-      push(error.message || 'No se pudo ejecutar el pronóstico.', 'error')
+      push(getErrorMessage(error, 'No se pudo ejecutar el pronóstico.'), 'error')
     } finally {
       setLoading(false)
     }
@@ -116,6 +144,18 @@ export default function Pronosticos() {
       ['Fecha', 'Pronóstico (unid.)', 'Límite inferior', 'Límite superior'],
     )
     push('Pronóstico exportado en formato CSV.', 'info', 'Archivo generado')
+  }
+
+  if (!forecast) {
+    return loadError ? (
+      <PageError
+        error={loadError}
+        title="No se pudo calcular el pronóstico"
+        onRetry={() => setAttempt((value) => value + 1)}
+      />
+    ) : (
+      <PageLoading label="Calculando pronóstico…" />
+    )
   }
 
   return (
@@ -142,6 +182,21 @@ export default function Pronosticos() {
           </>
         }
       />
+
+      {loadError && (
+        <div
+          role="alert"
+          className="flex flex-col gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <span>
+            No se pudo actualizar el pronóstico solicitado ({getErrorMessage(loadError)}). Se muestran los datos de{' '}
+            <strong>{forecast.sku.sku}</strong>.
+          </span>
+          <Button size="sm" variant="secondary" onClick={() => setAttempt((value) => value + 1)}>
+            Reintentar
+          </Button>
+        </div>
+      )}
 
       <Card className="p-4">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
@@ -194,14 +249,14 @@ export default function Pronosticos() {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
             <span className="inline-flex items-center gap-1.5 text-ink-500">
               <Database size={13} className="text-ink-400" />
-              {formatNumber(serverStats.datasetRows)} filas históricas
+              {formatNumber(model.datasetRows)} filas históricas
             </span>
             <span className="inline-flex items-center gap-1.5 text-ink-500">
               <Clock3 size={13} className="text-ink-400" />
-              Última ejecución {lastRun.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}
+              Última ejecución {lastRun ? formatTime(lastRun) : '—'}
             </span>
             <Badge tone="success" dot>
-              {serverStats.modelVersion}
+              {model.version}
             </Badge>
           </div>
         </div>
@@ -302,7 +357,7 @@ export default function Pronosticos() {
           <Card className="p-5">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-bold text-ink-950">Resumen de la proyección</h2>
-              <Badge tone="neutral">{horizon} d</Badge>
+              <Badge tone="neutral">{projectedDays} d</Badge>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3">
               <div className="rounded-xl bg-slate-50 p-3">
@@ -390,7 +445,7 @@ export default function Pronosticos() {
               </div>
               <div className="rounded-xl border border-slate-100 p-3">
                 <p className="text-[10px] uppercase tracking-wide text-ink-400">Último reentrenamiento</p>
-                <p className="mt-1 font-semibold text-ink-800">{serverStats.lastTraining}</p>
+                <p className="mt-1 font-semibold text-ink-800">{model.lastTraining}</p>
               </div>
             </div>
           </Card>
@@ -402,10 +457,10 @@ export default function Pronosticos() {
             </div>
             <p className="mt-2 text-[11px] leading-relaxed text-white/60">
               La demanda proyectada de <strong className="text-white">{forecast.sku.name}</strong> es de{' '}
-              <strong className="text-brand-200">{formatNumber(totalProjected)} unidades</strong> en {horizon} días.
-              {totalProjected > forecast.sku.avgDaily * horizon * 1.08
+              <strong className="text-brand-200">{formatNumber(totalProjected)} unidades</strong> en {projectedDays} días.
+              {totalProjected > forecast.sku.avgDaily * projectedDays * 1.08
                 ? ' Se observa una presión al alza: conviene adelantar el pedido.'
-                : totalProjected < forecast.sku.avgDaily * horizon * 0.92
+                : totalProjected < forecast.sku.avgDaily * projectedDays * 0.92
                   ? ' La proyección está por debajo del promedio: evita compras en exceso.'
                   : ' La proyección se mantiene alineada al promedio histórico del SKU.'}
             </p>

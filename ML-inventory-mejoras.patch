@@ -1,0 +1,3238 @@
+From 0ed39eff67016c3998b2c03033471695d6531bec Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Revisi=C3=B3n=20senior?= <review@example.invalid>
+Date: Sun, 8 Nov 2026 21:09:58 +0000
+Subject: [PATCH] Capa de servicios fail-closed, fechas independientes de la
+ zona horaria y pruebas
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Modo real / datos simulados
+- El modo demo solo se activa con VITE_USE_MOCK=true (antes: cualquier valor != 'false',
+  por lo que olvidar la variable dejaba producción en modo demo).
+- services/api.js es el único acceso a datos; el mock se carga con importación
+  dinámica y no forma parte del bundle de un build real (verificado).
+- Todas las páginas consumen la API vía useResource + ResourceBoundary (carga,
+  error y reintento). Antes fetchInventory/Recommendations/Alerts/Audit no se usaban.
+- Nuevos endpoints en el contrato: /dashboard, /ml/model, POST /inventory/lots,
+  POST /alerts/{id}/resolve.
+- Estado de alertas compartido (AlertsContext): el contador de la barra lateral
+  y la barra superior se actualizan al resolver.
+- Login en modo demo ya no acepta correos desconocidos como Administrador.
+- Auditoría: se eliminan métricas fijas presentadas como reales (Jest 86 %,
+  OWASP 0, WAPE 8,4 %); ahora llegan de la API o se ocultan.
+
+Fechas
+- lib/dates.js: "hoy" en America/Lima y aritmética de días de calendario sin
+  desfases (antes toISOString() adelantaba el día a partir de las 19:00 y
+  formatDate mostraba el día anterior).
+- daysLeft/status se derivan de la fecha de vencimiento con una sola regla
+  (config/domain.js); antes eran datos estáticos y el umbral 7/14 estaba triplicado.
+- Inventario valida fechas vacías/imposibles, producción futura y lotes vencidos.
+- Pronósticos: la proyección se deriva de los datos recibidos (corrige ventana
+  desfasada al cambiar de horizonte) y los errores de carga ya no se ignoran.
+
+Pruebas
+- Vitest + Testing Library: 49 pruebas (fechas en varias zonas horarias, dominio,
+  contrato de servicios, fail-closed, arquitectura y render de las 6 páginas).
+---
+ .env.demo                                  |   3 +
+ .env.development                           |   4 +
+ .env.example                               |  11 +-
+ README.md                                  |  85 ++++++++----
+ package.json                               |  12 +-
+ src/architecture.test.js                   |  42 ++++++
+ src/components/Layout.jsx                  |  31 +++--
+ src/components/Sidebar.jsx                 |   6 +-
+ src/components/Topbar.jsx                  |   7 +-
+ src/components/charts/CategoryDonut.jsx    |   6 +-
+ src/components/charts/ForecastChart.jsx    |   2 +-
+ src/components/charts/WapeChart.jsx        |   5 +-
+ src/components/charts/WeeklyTrendChart.jsx |   6 +-
+ src/components/ui/ExpiryBadge.jsx          |   3 +-
+ src/components/ui/ResourceBoundary.jsx     |  62 +++++++++
+ src/config/domain.js                       |  30 ++++
+ src/config/env.js                          |  20 +++
+ src/config/env.test.js                     |  39 ++++++
+ src/config/permissions.js                  |  33 +++++
+ src/context/AlertsContext.jsx              |  36 +++++
+ src/context/AuthContext.jsx                |  10 +-
+ src/hooks/useResource.js                   |  57 ++++++++
+ src/lib/dates.js                           |  79 +++++++++++
+ src/lib/dates.test.js                      |  83 +++++++++++
+ src/lib/errors.js                          |   6 +
+ src/lib/format.js                          |  13 ++
+ src/lib/inventory.js                       |  30 ++++
+ src/lib/inventory.test.js                  |  58 ++++++++
+ src/pages/Alertas.jsx                      |  61 +++++---
+ src/pages/Auditoria.jsx                    |  98 ++++++++-----
+ src/pages/Dashboard.jsx                    | 129 ++++++++++++-----
+ src/pages/Inventario.jsx                   | 144 +++++++++++--------
+ src/pages/Login.jsx                        |  56 +++++---
+ src/pages/Pronosticos.jsx                  | 125 ++++++++++++-----
+ src/pages/Reposicion.jsx                   |  26 ++--
+ src/pages/pages.smoke.test.jsx             | 102 ++++++++++++++
+ src/services/api.js                        | 143 ++++++++++---------
+ src/services/api.test.js                   |  94 +++++++++++++
+ src/services/mock/mockApi.js               | 141 +++++++++++++++++++
+ src/{data => services/mock}/mockData.js    | 154 ++++-----------------
+ src/test/global-setup.js                   |   5 +
+ src/test/setup.jsx                         |  17 +++
+ vite.config.js                             |  10 +-
+ 43 files changed, 1623 insertions(+), 461 deletions(-)
+ create mode 100644 .env.demo
+ create mode 100644 .env.development
+ create mode 100644 src/architecture.test.js
+ create mode 100644 src/components/ui/ResourceBoundary.jsx
+ create mode 100644 src/config/domain.js
+ create mode 100644 src/config/env.js
+ create mode 100644 src/config/env.test.js
+ create mode 100644 src/config/permissions.js
+ create mode 100644 src/context/AlertsContext.jsx
+ create mode 100644 src/hooks/useResource.js
+ create mode 100644 src/lib/dates.js
+ create mode 100644 src/lib/dates.test.js
+ create mode 100644 src/lib/errors.js
+ create mode 100644 src/lib/format.js
+ create mode 100644 src/lib/inventory.js
+ create mode 100644 src/lib/inventory.test.js
+ create mode 100644 src/pages/pages.smoke.test.jsx
+ create mode 100644 src/services/api.test.js
+ create mode 100644 src/services/mock/mockApi.js
+ rename src/{data => services/mock}/mockData.js (76%)
+ create mode 100644 src/test/global-setup.js
+ create mode 100644 src/test/setup.jsx
+
+diff --git a/.env.demo b/.env.demo
+new file mode 100644
+index 0000000..ae80f0f
+--- /dev/null
++++ b/.env.demo
+@@ -0,0 +1,3 @@
++# Usado por `npm run build:demo`: compila una versión con datos simulados
++# (por ejemplo, para publicar una demo del proyecto).
++VITE_USE_MOCK=true
+diff --git a/.env.development b/.env.development
+new file mode 100644
+index 0000000..5bc0e8a
+--- /dev/null
++++ b/.env.development
+@@ -0,0 +1,4 @@
++# Solo para `npm run dev`: arranca en modo demo sin configurar nada.
++# NO se aplica a `npm run build` (producción usa la API real salvo `build:demo`).
++# Para usar la API real en desarrollo, sobrescribe en .env.local: VITE_USE_MOCK=false
++VITE_USE_MOCK=true
+diff --git a/.env.example b/.env.example
+index a3aebef..b466e31 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,5 +1,10 @@
+-# URL base de la API FastAPI (RF-01 a RF-08)
++# URL base de la API FastAPI (RF-01 a RF-08).
++# OBLIGATORIA en un build de producción en modo real.
+ VITE_API_URL=http://localhost:8000/api/v1
+ 
+-# true = usa datos de demostración locales, false = consume la API real
+-VITE_USE_MOCK=true
++# El modo demo (datos simulados) SOLO se activa con el valor exacto "true".
++# Cualquier otro valor, o dejarla sin definir, usa la API real (falla cerrado).
++#   - `npm run dev` ya trae VITE_USE_MOCK=true desde .env.development.
++#   - Para consumir la API real en desarrollo, crea .env.local con VITE_USE_MOCK=false.
++#   - Para publicar una demo: `npm run build:demo`.
++VITE_USE_MOCK=false
+diff --git a/README.md b/README.md
+index e5f4742..b2c5195 100644
+--- a/README.md
++++ b/README.md
+@@ -46,10 +46,7 @@ El frontend es una SPA responsive con navegación protegida por permisos, simula
+ # 1. Instalar dependencias
+ npm install
+ 
+-# 2. Crear el archivo de variables de entorno (opcional en modo demo)
+-copy .env.example .env
+-
+-# 3. Iniciar el servidor de desarrollo
++# 2. Iniciar el servidor de desarrollo (arranca en modo demo, sin configurar nada)
+ npm run dev
+ ```
+ 
+@@ -58,7 +55,8 @@ La aplicación queda disponible en `http://localhost:5173`.
+ Para generar la versión de producción:
+ 
+ ```bash
+-npm run build
++npm run build        # modo real: consume la API (requiere VITE_API_URL)
++npm run build:demo   # modo demo: incluye datos simulados (p. ej. para publicar una demo)
+ npm run preview
+ ```
+ 
+@@ -133,31 +131,54 @@ RNF considerados en la interfaz: tiempos de carga controlados mediante estados d
+ 
+ ## Modo demo y conexión con FastAPI
+ 
+-Por defecto la aplicación funciona con **datos de demostración locales**, lo que permite evaluar todos los flujos sin backend.
++La interfaz obtiene **todos** sus datos a través de `src/services/api.js`. Ninguna página ni componente
++importa datos simulados directamente (hay una prueba automática que lo verifica).
++
++El modo demo **falla cerrado**: solo se activa con `VITE_USE_MOCK=true` (valor exacto). Cualquier otro valor,
++o no definir la variable, usa la API real.
++
++| Comando | Modo | Origen |
++| --- | --- | --- |
++| `npm run dev` | Demo | `.env.development` (solo desarrollo) |
++| `npm run build` | **API real** | Requiere `VITE_API_URL`; sin ella la app falla de forma visible al iniciar |
++| `npm run build:demo` | Demo | `.env.demo` |
+ 
+-Variables de entorno (`.env`):
++Para desarrollar contra el backend real, crea un `.env.local` (no se versiona):
+ 
+ ```env
++VITE_USE_MOCK=false
+ VITE_API_URL=http://localhost:8000/api/v1
+-VITE_USE_MOCK=true
+ ```
+ 
+-- `VITE_USE_MOCK=true`: usa `src/data/mockData.js` con latencias simuladas.
+-- `VITE_USE_MOCK=false`: consume los endpoints reales mediante Axios e incluye el token en `Authorization: Bearer <token>`.
++En modo real el token se envía en `Authorization: Bearer <token>`. En un build real **no se incluyen** los datos
++simulados: viven en un chunk (`mockApi`) que solo existe en builds de demo y se carga bajo demanda.
+ 
+ ## Contrato de API esperado
+ 
+ | Método | Endpoint | Uso |
+ | --- | --- | --- |
+-| `POST` | `/auth/login` | Inicio de sesión; retorna `{ token, user }` |
+-| `GET` | `/inventory/skus` | Catálogo de SKUs y lotes |
++| `POST` | `/auth/login` | Inicio de sesión; retorna `{ token, user }` (`user.permissions` opcional) |
++| `GET` | `/dashboard` | KPIs y serie semanal: `{ kpis, weeklyKpis, updatedAt }` |
++| `GET` | `/inventory/skus` | Catálogo y lotes: `{ skus, lots }` |
++| `POST` | `/inventory/lots` | Registra un lote; retorna el lote creado |
+ | `POST` | `/forecasting/predict` | Pronóstico por SKU y horizonte |
++| `GET` | `/ml/model` | Ficha del modelo: `{ version, lastTraining, datasetRows, algorithm?, split?, comparison[] }` |
+ | `GET` | `/orders/suggestions` | Sugerencias de reposición |
+ | `POST` | `/orders/suggestions/approve` | Aprobación de órdenes |
+-| `GET` | `/alerts` | Alertas de vencimiento y stock |
+-| `GET` | `/audit` | Métricas del modelo y logs de inferencia |
++| `GET` | `/alerts` | Alertas **activas** de vencimiento y stock |
++| `POST` | `/alerts/{id}/resolve` | Marca una alerta como atendida |
++| `GET` | `/audit` | `{ model, serverStats, inferenceLogs, forecastHistory, quality? }` |
+ | `POST` | `/ml/retrain` | Reentrenamiento del modelo |
+ 
++Notas del contrato:
++
++- Los lotes se envían con `expiry` (`YYYY-MM-DD`). El frontend calcula `daysLeft` y `status` a partir de esa fecha
++  con una única regla (`src/config/domain.js`), por lo que el backend no necesita enviarlos.
++- Las fechas de calendario (`production`, `expiry`, `labels`) son `YYYY-MM-DD` sin zona horaria. "Hoy" se evalúa en
++  `America/Lima` (`src/lib/dates.js`), no en la zona del navegador.
++- `quality` en `/audit` es opcional: si no viene, la tarjeta "Calidad del software" se oculta.
++- Los permisos de la interfaz son solo de experiencia de usuario; el backend debe autorizar cada endpoint.
++
+ Ejemplo de solicitud de pronóstico:
+ 
+ ```json
+@@ -189,7 +210,9 @@ ML/
+ ├── package.json
+ ├── tailwind.config.js
+ ├── vite.config.js
+-├── .env.example
++├── .env.example            # Plantilla de variables
++├── .env.development        # Solo `npm run dev`: modo demo
++├── .env.demo               # Solo `npm run build:demo`
+ ├── shots/                  # Capturas de la interfaz
+ └── src/
+     ├── main.jsx
+@@ -204,15 +227,24 @@ ML/
+     │   └── ui/             # Componentes reutilizables
+     ├── context/
+     │   ├── AuthContext.jsx
+-    │   └── ToastContext.jsx
+-    ├── data/
+-    │   └── mockData.js     # Datos de demostración
++    │   ├── ToastContext.jsx
++    │   └── AlertsContext.jsx   # Alertas compartidas (barra lateral, topbar, página)
++    ├── config/
++    │   ├── env.js              # USE_MOCK (falla cerrado) y API_URL
++    │   ├── domain.js           # Categorías y semáforo de vencimiento (fuente única)
++    │   └── permissions.js      # Permisos por rol (respaldo de la UI)
++    ├── hooks/
++    │   └── useResource.js      # Carga con estados de carga/error/reintento
+     ├── lib/
+-    │   ├── charts.js
+-    │   └── utils.js
+-    ├── pages/              # Login, Dashboard, Inventario, etc.
++    │   ├── dates.js            # Fechas independientes de la zona del navegador
++    │   ├── format.js           # Formateo de números y soles
++    │   ├── inventory.js        # Derivados de inventario (daysLeft, resúmenes)
++    │   └── errors.js, charts.js, utils.js
++    ├── pages/                  # Login, Dashboard, Inventario, etc.
++    ├── test/                   # Configuración de Vitest
+     └── services/
+-        └── api.js          # Capa Axios + conmutador mock
++        ├── api.js              # ÚNICO acceso a datos: Axios o mock (carga dinámica)
++        └── mock/               # Datos y API simulada (solo en builds de demo)
+ ```
+ 
+ ## Scripts disponibles
+@@ -220,8 +252,11 @@ ML/
+ | Comando | Descripción |
+ | --- | --- |
+ | `npm run dev` | Servidor de desarrollo en `http://localhost:5173` |
+-| `npm run build` | Compilación de producción en `dist/` |
++| `npm run build` | Compilación de producción en `dist/` (API real) |
++| `npm run build:demo` | Compilación con datos simulados |
+ | `npm run preview` | Previsualización del build de producción |
++| `npm test` | Pruebas (Vitest + Testing Library) |
++| `npm run test:watch` | Pruebas en modo observador |
+ 
+ ## Capturas de pantalla
+ 
+@@ -243,5 +278,7 @@ También se incluyen vistas móviles en `shots/08-mobile-dashboard.png` y `shots
+ 
+ - Los datos, métricas y recomendaciones son **supuestos de trabajo** alineados a la ficha del proyecto; no provienen todavía del backend productivo.
+ - La simulación JWT es solo para demostración: el backend real debe firmar y validar los tokens.
+-- Los cambios realizados en modo demo (lotes, aprobaciones, alertas y reentrenamiento) se mantienen en memoria de la sesión y no se persisten.
++- Los cambios realizados en modo demo (lotes, alertas resueltas) se mantienen en memoria de la sesión y no se persisten; las aprobaciones de reposición y el reentrenamiento solo se reflejan en la pantalla en curso.
++- Los umbrales de la ventana "Configurar umbrales" de Alertas aún no se aplican a ninguna regla (pendiente de backend).
++- En modo real, la autenticación guarda el token en `localStorage`; para producción se recomienda una cookie `httpOnly`.
+ - `npm install` puede reportar vulnerabilidades en dependencias de desarrollo; se recomienda ejecutar `npm audit` y actualizar antes de un despliegue real.
+diff --git a/package.json b/package.json
+index a1a671e..9a23965 100644
+--- a/package.json
++++ b/package.json
+@@ -7,7 +7,10 @@
+   "scripts": {
+     "dev": "vite",
+     "build": "vite build",
+-    "preview": "vite preview"
++    "build:demo": "vite build --mode demo",
++    "preview": "vite preview",
++    "test": "vitest run",
++    "test:watch": "vitest"
+   },
+   "dependencies": {
+     "axios": "^1.7.9",
+@@ -19,10 +22,15 @@
+     "react-router-dom": "^6.28.0"
+   },
+   "devDependencies": {
++    "@testing-library/dom": "^10.4.2",
++    "@testing-library/jest-dom": "^6.9.1",
++    "@testing-library/react": "^16.3.3",
+     "@vitejs/plugin-react": "^4.3.4",
+     "autoprefixer": "^10.4.20",
++    "jsdom": "^25.0.1",
+     "postcss": "^8.4.49",
+     "tailwindcss": "^3.4.17",
+-    "vite": "^5.4.11"
++    "vite": "^5.4.11",
++    "vitest": "^2.1.9"
+   }
+ }
+diff --git a/src/architecture.test.js b/src/architecture.test.js
+new file mode 100644
+index 0000000..313c0b1
+--- /dev/null
++++ b/src/architecture.test.js
+@@ -0,0 +1,42 @@
++// @vitest-environment node
++import { readdirSync, readFileSync, statSync } from 'node:fs'
++import { join, relative, sep } from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { describe, expect, it } from 'vitest'
++
++const SRC = fileURLToPath(new URL('.', import.meta.url))
++
++const walk = (dir) =>
++  readdirSync(dir).flatMap((name) => {
++    const path = join(dir, name)
++    return statSync(path).isDirectory() ? walk(path) : [path]
++  })
++
++const sources = walk(SRC)
++  .filter((file) => /\.(js|jsx)$/.test(file))
++  .map((file) => ({ file, rel: relative(SRC, file).split(sep).join('/') }))
++  .filter(({ rel }) => !rel.includes('.test.') && !rel.startsWith('test/'))
++
++describe('arquitectura: los datos simulados no se filtran a la interfaz', () => {
++  it('solo services/ puede referenciar los módulos mock', () => {
++    const offenders = sources
++      .filter(({ rel }) => !rel.startsWith('services/'))
++      .filter(({ file }) => /services\/mock|mockData|mockApi/.test(readFileSync(file, 'utf-8')))
++      .map(({ rel }) => rel)
++    expect(offenders).toEqual([])
++  })
++
++  it('services/api.js carga el mock con importación dinámica, nunca estática', () => {
++    const api = readFileSync(join(SRC, 'services/api.js'), 'utf-8')
++    expect(api).toMatch(/import\(['"]\.\/mock\/mockApi['"]\)/)
++    expect(api).not.toMatch(/^import .*mock/m)
++  })
++
++  it('ninguna página ni componente llama a toISOString() para obtener la fecha de hoy', () => {
++    const offenders = sources
++      .filter(({ rel }) => rel.startsWith('pages/') || rel.startsWith('components/'))
++      .filter(({ file }) => /toISOString\(\)\s*\.slice/.test(readFileSync(file, 'utf-8')))
++      .map(({ rel }) => rel)
++    expect(offenders).toEqual([])
++  })
++})
+diff --git a/src/components/Layout.jsx b/src/components/Layout.jsx
+index 6caf723..9898892 100644
+--- a/src/components/Layout.jsx
++++ b/src/components/Layout.jsx
+@@ -1,5 +1,6 @@
+ import { useCallback, useState } from 'react'
+ import { Outlet } from 'react-router-dom'
++import { AlertsProvider } from '../context/AlertsContext'
+ import Sidebar from './Sidebar'
+ import Topbar from './Topbar'
+ 
+@@ -8,20 +9,22 @@ export default function Layout() {
+   const closeSidebar = useCallback(() => setSidebarOpen(false), [])
+ 
+   return (
+-    <div className="min-h-screen bg-slate-50">
+-      <Sidebar open={sidebarOpen} onClose={closeSidebar} />
+-      <div className="lg:pl-[268px]">
+-        <Topbar onMenu={() => setSidebarOpen(true)} />
+-        <main className="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+-          <Outlet />
+-          <footer className="mt-10 flex flex-col gap-2 border-t border-slate-200/70 pt-5 text-[11px] text-ink-400 sm:flex-row sm:items-center sm:justify-between">
+-            <p>FríoPredict · Proyecto de investigación, Rico Alimentos S.A.C. Arequipa, 2026.</p>
+-            <p>
+-              React 18 · TailwindCSS · Chart.js · FastAPI · PostgreSQL 15
+-            </p>
+-          </footer>
+-        </main>
++    <AlertsProvider>
++      <div className="min-h-screen bg-slate-50">
++        <Sidebar open={sidebarOpen} onClose={closeSidebar} />
++        <div className="lg:pl-[268px]">
++          <Topbar onMenu={() => setSidebarOpen(true)} />
++          <main className="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
++            <Outlet />
++            <footer className="mt-10 flex flex-col gap-2 border-t border-slate-200/70 pt-5 text-[11px] text-ink-400 sm:flex-row sm:items-center sm:justify-between">
++              <p>FríoPredict · Proyecto de investigación, Rico Alimentos S.A.C. Arequipa, 2026.</p>
++              <p>
++                React 18 · TailwindCSS · Chart.js · FastAPI · PostgreSQL 15
++              </p>
++            </footer>
++          </main>
++        </div>
+       </div>
+-    </div>
++    </AlertsProvider>
+   )
+ }
+diff --git a/src/components/Sidebar.jsx b/src/components/Sidebar.jsx
+index ab79546..ff519ee 100644
+--- a/src/components/Sidebar.jsx
++++ b/src/components/Sidebar.jsx
+@@ -13,7 +13,7 @@ import {
+   X,
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+-import { alerts } from '../data/mockData'
++import { useAlerts } from '../context/AlertsContext'
+ import { cn } from '../lib/utils'
+ 
+ export const navigation = [
+@@ -34,10 +34,10 @@ export const routeTitles = {
+   '/auditoria': { title: 'Auditoría del modelo', sub: 'Métricas fuera de muestra y MLOps' },
+ }
+ 
+-const criticalAlerts = alerts.filter((alert) => alert.severity === 'critical')
+-
+ export default function Sidebar({ open, onClose }) {
+   const { user, logout, can } = useAuth()
++  const { alerts } = useAlerts()
++  const criticalAlerts = useMemo(() => alerts.filter((alert) => alert.severity === 'critical'), [alerts])
+   const navigate = useNavigate()
+   const location = useLocation()
+   const [notificationsOpen, setNotificationsOpen] = useState(false)
+diff --git a/src/components/Topbar.jsx b/src/components/Topbar.jsx
+index c73d928..eeb164c 100644
+--- a/src/components/Topbar.jsx
++++ b/src/components/Topbar.jsx
+@@ -1,17 +1,18 @@
+ import { useEffect, useRef, useState } from 'react'
+ import { Link, useLocation } from 'react-router-dom'
+ import { Bell, CalendarDays, ChevronDown, Menu, Search, Snowflake } from 'lucide-react'
+-import { alerts, formatLongDate } from '../data/mockData'
++import { formatLongDate } from '../lib/dates'
+ import { useAuth } from '../context/AuthContext'
++import { useAlerts } from '../context/AlertsContext'
+ import { isMockMode } from '../services/api'
+ import { cn } from '../lib/utils'
+ import { routeTitles } from './Sidebar'
+ 
+-const recent = alerts.slice(0, 4)
+-
+ export default function Topbar({ onMenu }) {
+   const location = useLocation()
+   const { user } = useAuth()
++  const { alerts } = useAlerts()
++  const recent = alerts.slice(0, 4)
+   const [open, setOpen] = useState(false)
+   const [searchFocused, setSearchFocused] = useState(false)
+   const popoverRef = useRef(null)
+diff --git a/src/components/charts/CategoryDonut.jsx b/src/components/charts/CategoryDonut.jsx
+index 0bebe95..162f087 100644
+--- a/src/components/charts/CategoryDonut.jsx
++++ b/src/components/charts/CategoryDonut.jsx
+@@ -1,6 +1,6 @@
+ import { useMemo } from 'react'
+ import { Doughnut } from 'react-chartjs-2'
+-import { categoryStock, formatNumber } from '../../data/mockData'
++import { formatNumber } from '../../lib/format'
+ 
+ const centerTextPlugin = {
+   id: 'centerText',
+@@ -24,7 +24,7 @@ const centerTextPlugin = {
+   },
+ }
+ 
+-export default function CategoryDonut({ height = 210 }) {
++export default function CategoryDonut({ data: categoryStock, height = 210 }) {
+   const total = categoryStock.reduce((sum, category) => sum + category.units, 0)
+ 
+   const data = useMemo(
+@@ -41,7 +41,7 @@ export default function CategoryDonut({ height = 210 }) {
+         },
+       ],
+     }),
+-    [],
++    [categoryStock],
+   )
+ 
+   const options = useMemo(
+diff --git a/src/components/charts/ForecastChart.jsx b/src/components/charts/ForecastChart.jsx
+index af498c6..c0b98fd 100644
+--- a/src/components/charts/ForecastChart.jsx
++++ b/src/components/charts/ForecastChart.jsx
+@@ -1,6 +1,6 @@
+ import { useMemo } from 'react'
+ import { Line } from 'react-chartjs-2'
+-import { formatDate } from '../../data/mockData'
++import { formatDate } from '../../lib/dates'
+ import { tooltipStyle } from '../../lib/charts'
+ 
+ const todayLinePlugin = {
+diff --git a/src/components/charts/WapeChart.jsx b/src/components/charts/WapeChart.jsx
+index 58e2ed0..ca18758 100644
+--- a/src/components/charts/WapeChart.jsx
++++ b/src/components/charts/WapeChart.jsx
+@@ -1,9 +1,8 @@
+ import { useMemo } from 'react'
+ import { Line } from 'react-chartjs-2'
+-import { forecastHistory } from '../../data/mockData'
+ import { tooltipStyle } from '../../lib/charts'
+ 
+-export default function WapeChart({ height = 250, threshold = 12 }) {
++export default function WapeChart({ data: forecastHistory, height = 250, threshold = 12 }) {
+   const data = useMemo(
+     () => ({
+       labels: forecastHistory.map((item) => item.week),
+@@ -41,7 +40,7 @@ export default function WapeChart({ height = 250, threshold = 12 }) {
+         },
+       ],
+     }),
+-    [threshold],
++    [forecastHistory, threshold],
+   )
+ 
+   const options = useMemo(
+diff --git a/src/components/charts/WeeklyTrendChart.jsx b/src/components/charts/WeeklyTrendChart.jsx
+index d23916e..14d503d 100644
+--- a/src/components/charts/WeeklyTrendChart.jsx
++++ b/src/components/charts/WeeklyTrendChart.jsx
+@@ -1,9 +1,9 @@
+ import { useMemo } from 'react'
+ import { Bar } from 'react-chartjs-2'
+-import { formatSoles, weeklyKpis } from '../../data/mockData'
++import { formatSoles } from '../../lib/format'
+ import { tooltipStyle } from '../../lib/charts'
+ 
+-export default function WeeklyTrendChart({ height = 260 }) {
++export default function WeeklyTrendChart({ data: weeklyKpis, height = 260 }) {
+   const data = useMemo(
+     () => ({
+       labels: weeklyKpis.map((item) => item.week),
+@@ -37,7 +37,7 @@ export default function WeeklyTrendChart({ height = 260 }) {
+         },
+       ],
+     }),
+-    [],
++    [weeklyKpis],
+   )
+ 
+   const options = useMemo(
+diff --git a/src/components/ui/ExpiryBadge.jsx b/src/components/ui/ExpiryBadge.jsx
+index 7b728a3..107c316 100644
+--- a/src/components/ui/ExpiryBadge.jsx
++++ b/src/components/ui/ExpiryBadge.jsx
+@@ -1,6 +1,7 @@
+ import { AlertTriangle, ShieldCheck, Timer } from 'lucide-react'
+ import { cn } from '../../lib/utils'
+-import { expiryMeta, formatDate } from '../../data/mockData'
++import { expiryMeta } from '../../config/domain'
++import { formatDate } from '../../lib/dates'
+ 
+ export default function ExpiryBadge({ daysLeft, date, withIcon = true, className }) {
+   const meta = expiryMeta(daysLeft)
+diff --git a/src/components/ui/ResourceBoundary.jsx b/src/components/ui/ResourceBoundary.jsx
+new file mode 100644
+index 0000000..73f1840
+--- /dev/null
++++ b/src/components/ui/ResourceBoundary.jsx
+@@ -0,0 +1,62 @@
++import { TriangleAlert, RefreshCcw } from 'lucide-react'
++import { getErrorMessage } from '../../lib/errors'
++import Button from './Button'
++
++export function PageLoading({ label = 'Cargando…' }) {
++  return (
++    <div
++      role="status"
++      aria-live="polite"
++      className="flex min-h-[40vh] flex-col items-center justify-center gap-3 text-ink-500"
++    >
++      <span className="h-8 w-8 animate-spin rounded-full border-[3px] border-brand-500 border-t-transparent" />
++      <p className="text-xs font-semibold">{label}</p>
++    </div>
++  )
++}
++
++export function PageError({ error, onRetry, title = 'No se pudo cargar la información' }) {
++  return (
++    <div
++      role="alert"
++      className="mx-auto flex min-h-[40vh] max-w-md flex-col items-center justify-center gap-3 px-6 text-center"
++    >
++      <span className="grid h-12 w-12 place-items-center rounded-2xl bg-rose-50 text-rose-600">
++        <TriangleAlert size={22} />
++      </span>
++      <p className="text-sm font-semibold text-ink-800">{title}</p>
++      <p className="text-xs leading-relaxed text-ink-500">{getErrorMessage(error)}</p>
++      {onRetry && (
++        <Button variant="secondary" size="sm" onClick={onRetry}>
++          <RefreshCcw size={14} />
++          Reintentar
++        </Button>
++      )}
++    </div>
++  )
++}
++
++/**
++ * Muestra carga / error / contenido para uno o varios recursos de useResource.
++ * Con varios recursos, `children` recibe un dato por recurso, en el mismo orden.
++ *
++ *   <ResourceBoundary resource={inventory}>{(data) => <Vista data={data} />}</ResourceBoundary>
++ *   <ResourceBoundary resources={[a, b]}>{(dataA, dataB) => …}</ResourceBoundary>
++ */
++export default function ResourceBoundary({ resource, resources, label, children }) {
++  const list = resources ?? [resource]
++  const failed = list.find((item) => item.error && !item.data)
++  const pending = list.some((item) => !item.data && !item.error)
++
++  if (failed) {
++    return (
++      <PageError
++        error={failed.error}
++        onRetry={() => list.filter((item) => item.error && !item.data).forEach((item) => item.reload())}
++      />
++    )
++  }
++  if (pending) return <PageLoading label={label} />
++
++  return children(...list.map((item) => item.data))
++}
+diff --git a/src/config/domain.js b/src/config/domain.js
+new file mode 100644
+index 0000000..ad70dd0
+--- /dev/null
++++ b/src/config/domain.js
+@@ -0,0 +1,30 @@
++/** Maestros y reglas de dominio compartidas por toda la interfaz. */
++
++export const categories = [
++  { id: 'embutidos', name: 'Embutidos', color: '#0ea5e9', soft: 'bg-sky-50 text-sky-700 ring-sky-200' },
++  { id: 'lacteos', name: 'Lácteos', color: '#14b8a6', soft: 'bg-teal-50 text-teal-700 ring-teal-200' },
++  { id: 'carnes', name: 'Carnes frías', color: '#6366f1', soft: 'bg-indigo-50 text-indigo-700 ring-indigo-200' },
++]
++
++export const categoryMeta = (name) =>
++  categories.find((category) => category.name === name) || categories[0]
++
++/**
++ * Umbrales del semáforo de vencimiento (días restantes).
++ * ÚNICA fuente de verdad: antes estaban duplicados en tres lugares.
++ */
++export const EXPIRY_THRESHOLDS = Object.freeze({ critical: 7, warning: 14 })
++
++export const expiryStatus = (daysLeft) => {
++  if (daysLeft <= EXPIRY_THRESHOLDS.critical) return 'critical'
++  if (daysLeft <= EXPIRY_THRESHOLDS.warning) return 'warning'
++  return 'ok'
++}
++
++const EXPIRY_META = {
++  critical: { label: 'Crítico', tone: 'critical', color: '#ef4444' },
++  warning: { label: 'Por vencer', tone: 'warning', color: '#f59e0b' },
++  ok: { label: 'Óptimo', tone: 'ok', color: '#10b981' },
++}
++
++export const expiryMeta = (daysLeft) => EXPIRY_META[expiryStatus(daysLeft)]
+diff --git a/src/config/env.js b/src/config/env.js
+new file mode 100644
+index 0000000..7ec8bc4
+--- /dev/null
++++ b/src/config/env.js
+@@ -0,0 +1,20 @@
++/**
++ * Configuración de entorno.
++ *
++ * Falla cerrado: el modo demo (datos simulados) SOLO se activa con
++ * VITE_USE_MOCK=true de forma explícita. Cualquier otro valor, o la ausencia
++ * de la variable, usa la API real.
++ */
++export const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true'
++
++const configuredUrl = import.meta.env.VITE_API_URL
++
++// En un build de producción en modo real, una URL ausente es un error de
++// despliegue: es preferible fallar de forma visible a apuntar a localhost.
++if (!USE_MOCK && !configuredUrl && import.meta.env.PROD) {
++  throw new Error(
++    'VITE_API_URL no está definida. Configúrala o compila con VITE_USE_MOCK=true para una demo.',
++  )
++}
++
++export const API_URL = configuredUrl || 'http://localhost:8000/api/v1'
+diff --git a/src/config/env.test.js b/src/config/env.test.js
+new file mode 100644
+index 0000000..437a06f
+--- /dev/null
++++ b/src/config/env.test.js
+@@ -0,0 +1,39 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++afterEach(() => {
++  vi.unstubAllEnvs()
++  vi.resetModules()
++})
++
++describe('modo demo falla cerrado', () => {
++  it.each([
++    ['true', true],
++    ['false', false],
++    ['', false],
++    ['TRUE', false],
++    ['1', false],
++    ['yes', false],
++  ])('VITE_USE_MOCK=%j → USE_MOCK=%s', async (value, expected) => {
++    vi.stubEnv('VITE_USE_MOCK', value)
++    vi.resetModules()
++    const { USE_MOCK } = await import('./env')
++    expect(USE_MOCK).toBe(expected)
++  })
++
++  it('en producción y modo real exige VITE_API_URL', async () => {
++    vi.stubEnv('VITE_USE_MOCK', 'false')
++    vi.stubEnv('VITE_API_URL', '')
++    vi.stubEnv('PROD', true)
++    vi.resetModules()
++    await expect(import('./env')).rejects.toThrow(/VITE_API_URL/)
++  })
++
++  it('en producción con VITE_API_URL definida no falla', async () => {
++    vi.stubEnv('VITE_USE_MOCK', 'false')
++    vi.stubEnv('VITE_API_URL', 'https://api.ejemplo.pe/api/v1')
++    vi.stubEnv('PROD', true)
++    vi.resetModules()
++    const { API_URL } = await import('./env')
++    expect(API_URL).toBe('https://api.ejemplo.pe/api/v1')
++  })
++})
+diff --git a/src/config/permissions.js b/src/config/permissions.js
+new file mode 100644
+index 0000000..3a8fae4
+--- /dev/null
++++ b/src/config/permissions.js
+@@ -0,0 +1,33 @@
++/**
++ * Permisos por rol. Se usan como respaldo cuando la API no devuelve
++ * `user.permissions` en la respuesta de login. La autorización real debe
++ * validarse siempre en el backend: esto solo gobierna la interfaz.
++ */
++export const ROLE_PERMISSIONS = {
++  Administrador: ['*'],
++  'Jefe de Almacén': [
++    'dashboard',
++    'inventory:read',
++    'forecast:read',
++    'orders:read',
++    'orders:approve',
++    'alerts',
++    'audit:read',
++  ],
++  'Analista de Compras': [
++    'dashboard',
++    'inventory:read',
++    'inventory:write',
++    'forecast:read',
++    'forecast:run',
++    'orders:read',
++    'alerts',
++    'audit:read',
++  ],
++  'Operador de Cámara': [
++    'dashboard',
++    'inventory:read',
++    'inventory:write',
++    'alerts',
++  ],
++}
+diff --git a/src/context/AlertsContext.jsx b/src/context/AlertsContext.jsx
+new file mode 100644
+index 0000000..1cabc2b
+--- /dev/null
++++ b/src/context/AlertsContext.jsx
+@@ -0,0 +1,36 @@
++import { createContext, useCallback, useContext, useMemo } from 'react'
++import { fetchAlerts, resolveAlert } from '../services/api'
++import { useResource } from '../hooks/useResource'
++
++const AlertsContext = createContext(null)
++
++/**
++ * Estado compartido de alertas: lo consumen la barra lateral (contador), la
++ * barra superior (alertas recientes) y la página de Alertas, de modo que al
++ * resolver una alerta todos se actualizan a la vez.
++ */
++export function AlertsProvider({ children }) {
++  const resource = useResource(fetchAlerts)
++  const { data, loading, error, reload, setData } = resource
++
++  const resolve = useCallback(
++    async (id) => {
++      await resolveAlert(id)
++      setData((current) => (current ?? []).filter((alert) => alert.id !== id))
++    },
++    [setData],
++  )
++
++  const value = useMemo(
++    () => ({ alerts: data ?? [], ready: data !== null, loading, error, reload, resolve }),
++    [data, loading, error, reload, resolve],
++  )
++
++  return <AlertsContext.Provider value={value}>{children}</AlertsContext.Provider>
++}
++
++export const useAlerts = () => {
++  const context = useContext(AlertsContext)
++  if (!context) throw new Error('useAlerts debe usarse dentro de AlertsProvider')
++  return context
++}
+diff --git a/src/context/AuthContext.jsx b/src/context/AuthContext.jsx
+index 3832a54..f8cf6bf 100644
+--- a/src/context/AuthContext.jsx
++++ b/src/context/AuthContext.jsx
+@@ -1,6 +1,6 @@
+ import { createContext, useCallback, useContext, useMemo, useState } from 'react'
+ import { login as loginRequest } from '../services/api'
+-import { ROLE_PERMISSIONS } from '../data/mockData'
++import { ROLE_PERMISSIONS } from '../config/permissions'
+ 
+ const AuthContext = createContext(null)
+ const STORAGE_KEY = 'frio.auth'
+@@ -38,7 +38,13 @@ export function AuthProvider({ children }) {
+     setSession(null)
+   }, [])
+ 
+-  const permissions = session?.user ? ROLE_PERMISSIONS[session.user.role] || [] : []
++  // Permisos de la API (user.permissions) con respaldo por rol. Memoizado para
++  // que `can` sea estable entre renders.
++  const permissions = useMemo(() => {
++    const user = session?.user
++    if (!user) return []
++    return user.permissions ?? ROLE_PERMISSIONS[user.role] ?? []
++  }, [session])
+ 
+   const can = useCallback(
+     (permission) => permissions.includes('*') || permissions.includes(permission),
+diff --git a/src/hooks/useResource.js b/src/hooks/useResource.js
+new file mode 100644
+index 0000000..6910e39
+--- /dev/null
++++ b/src/hooks/useResource.js
+@@ -0,0 +1,57 @@
++import { useCallback, useEffect, useRef, useState } from 'react'
++
++/**
++ * Carga un recurso asíncrono con estados de carga/error, reintento y
++ * protección contra respuestas fuera de orden.
++ *
++ *   const { data, loading, error, reload, setData } = useResource(fetchAlerts)
++ *   const forecast = useResource(() => fetchForecast(id, h), [id, h])
++ *   const orders = useResource(fetchRecommendations, [], { enabled: can('orders:read') })
++ *
++ * Mantiene `data` anterior mientras recarga (sin parpadeos). Si más adelante
++ * necesitas caché, deduplicación o revalidación, migrar a TanStack Query es
++ * directo: la firma de este hook fue pensada para ser equivalente.
++ */
++export function useResource(fetcher, deps = [], { enabled = true } = {}) {
++  const [state, setState] = useState({ data: null, error: null, loading: enabled })
++  const [attempt, setAttempt] = useState(0)
++  const fetcherRef = useRef(fetcher)
++  fetcherRef.current = fetcher
++
++  useEffect(() => {
++    if (!enabled) {
++      setState((current) => ({ ...current, loading: false }))
++      return undefined
++    }
++
++    let active = true
++    setState((current) => ({ ...current, loading: true, error: null }))
++
++    Promise.resolve()
++      .then(() => fetcherRef.current())
++      .then((data) => {
++        if (active) setState({ data, error: null, loading: false })
++      })
++      .catch((error) => {
++        if (active) setState((current) => ({ ...current, error, loading: false }))
++      })
++
++    return () => {
++      active = false
++    }
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [...deps, attempt, enabled])
++
++  const reload = useCallback(() => setAttempt((value) => value + 1), [])
++
++  const setData = useCallback(
++    (updater) =>
++      setState((current) => ({
++        ...current,
++        data: typeof updater === 'function' ? updater(current.data) : updater,
++      })),
++    [],
++  )
++
++  return { ...state, reload, setData }
++}
+diff --git a/src/lib/dates.js b/src/lib/dates.js
+new file mode 100644
+index 0000000..9fb4cc7
+--- /dev/null
++++ b/src/lib/dates.js
+@@ -0,0 +1,79 @@
++/**
++ * Utilidades de fecha independientes de la zona horaria del navegador.
++ *
++ * Reglas:
++ *  - Una fecha "de calendario" (YYYY-MM-DD: vencimiento, producción…) se trata
++ *    siempre como día de calendario, nunca como instante. Internamente usa UTC
++ *    solo como aritmética de días, de modo que no hay desfases por zona/DST.
++ *  - "Hoy" y las horas se calculan en la zona del negocio (APP_TIMEZONE).
++ */
++
++export const APP_TIMEZONE = 'America/Lima'
++
++const DAY = 86_400_000
++const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/
++
++export const isDateOnly = (value) => typeof value === 'string' && ISO_DATE.test(value)
++
++const utcMs = (iso) => {
++  const match = ISO_DATE.exec(iso)
++  if (!match) throw new RangeError(`Fecha ISO inválida: ${iso}`)
++  return Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
++}
++
++const isoFromUtcMs = (ms) => new Date(ms).toISOString().slice(0, 10)
++
++/** true solo para fechas reales (rechaza '', 'abc' y también 2026-02-31). */
++export const isValidISODate = (value) => isDateOnly(value) && isoFromUtcMs(utcMs(value)) === value
++
++/** Fecha de hoy (YYYY-MM-DD) en la zona del negocio. */
++export const todayLocal = (now = new Date()) => {
++  const parts = new Intl.DateTimeFormat('en-US', {
++    timeZone: APP_TIMEZONE,
++    year: 'numeric',
++    month: '2-digit',
++    day: '2-digit',
++  }).formatToParts(now)
++  const pick = (type) => parts.find((part) => part.type === type).value
++  return `${pick('year')}-${pick('month')}-${pick('day')}`
++}
++
++export const addDaysISO = (iso, days) => isoFromUtcMs(utcMs(iso) + days * DAY)
++
++export const daysBetween = (fromIso, toIso) => Math.round((utcMs(toIso) - utcMs(fromIso)) / DAY)
++
++/** Días que faltan desde hoy (zona del negocio) hasta una fecha de calendario. */
++export const daysUntil = (iso, now = new Date()) => daysBetween(todayLocal(now), iso)
++
++/** Día de la semana de una fecha de calendario (0 = domingo). */
++export const weekdayOf = (iso) => new Date(utcMs(iso)).getUTCDay()
++
++/** Hora actual (0-23) en la zona del negocio. */
++export const currentHour = (now = new Date()) =>
++  Number(
++    new Intl.DateTimeFormat('en-US', {
++      timeZone: APP_TIMEZONE,
++      hour: 'numeric',
++      hourCycle: 'h23',
++    }).format(now),
++  )
++
++const toDate = (value) => {
++  if (value instanceof Date) return value
++  return isDateOnly(value) ? new Date(utcMs(value)) : new Date(value)
++}
++
++// Fechas de calendario se formatean en UTC (el mismo día que se guardó);
++// instantes se formatean en la zona del negocio.
++const zoneFor = (value) => (isDateOnly(value) ? 'UTC' : APP_TIMEZONE)
++
++const format = (value, options) =>
++  new Intl.DateTimeFormat('es-PE', { timeZone: zoneFor(value), ...options }).format(toDate(value))
++
++export const formatDate = (value, options = {}) =>
++  format(value, { day: '2-digit', month: 'short', ...options })
++
++export const formatLongDate = (value) =>
++  format(value, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
++
++export const formatTime = (value) => format(value, { hour: '2-digit', minute: '2-digit' })
+diff --git a/src/lib/dates.test.js b/src/lib/dates.test.js
+new file mode 100644
+index 0000000..db1ad26
+--- /dev/null
++++ b/src/lib/dates.test.js
+@@ -0,0 +1,83 @@
++import { describe, expect, it } from 'vitest'
++import {
++  addDaysISO,
++  currentHour,
++  daysBetween,
++  daysUntil,
++  formatDate,
++  formatTime,
++  isValidISODate,
++  todayLocal,
++  weekdayOf,
++} from './dates'
++
++// 02:30 UTC del 9-nov-2026 = 21:30 del 8-nov en Lima (UTC-5).
++const NIGHT_IN_LIMA = new Date('2026-11-09T02:30:00Z')
++
++describe('todayLocal', () => {
++  it('usa la zona del negocio (Lima), no UTC ni la del equipo', () => {
++    expect(todayLocal(NIGHT_IN_LIMA)).toBe('2026-11-08') // con toISOString() daba 2026-11-09
++    expect(todayLocal(new Date('2026-11-09T04:59:59Z'))).toBe('2026-11-08')
++    expect(todayLocal(new Date('2026-11-09T05:00:00Z'))).toBe('2026-11-09')
++  })
++})
++
++describe('fechas de calendario', () => {
++  it('formatDate no desplaza el día (antes mostraba 07 nov)', () => {
++    const text = formatDate('2026-11-08')
++    expect(text).toMatch(/08/)
++    expect(text).not.toMatch(/07/)
++  })
++
++  it('addDaysISO cruza meses, años y bisiestos', () => {
++    expect(addDaysISO('2026-02-27', 3)).toBe('2026-03-02')
++    expect(addDaysISO('2028-02-28', 1)).toBe('2028-02-29')
++    expect(addDaysISO('2026-12-31', 1)).toBe('2027-01-01')
++    expect(addDaysISO('2026-03-01', -1)).toBe('2026-02-28')
++  })
++
++  it('daysBetween / daysUntil cuentan días de calendario', () => {
++    expect(daysBetween('2026-11-08', '2026-11-22')).toBe(14)
++    expect(daysBetween('2026-11-22', '2026-11-08')).toBe(-14)
++    // De noche en Lima "hoy" sigue siendo el 8: faltan 7 días para el 15 (no 6).
++    expect(daysUntil('2026-11-15', NIGHT_IN_LIMA)).toBe(7)
++  })
++
++  it('weekdayOf devuelve el día de la semana de la fecha de calendario', () => {
++    expect(weekdayOf('2026-11-08')).toBe(0) // domingo
++    expect(weekdayOf('2026-11-09')).toBe(1) // lunes
++  })
++
++  it('isValidISODate rechaza vacío, texto y fechas imposibles', () => {
++    expect(isValidISODate('2026-11-08')).toBe(true)
++    expect(isValidISODate('')).toBe(false)
++    expect(isValidISODate('abc')).toBe(false)
++    expect(isValidISODate('2026-02-31')).toBe(false)
++    expect(isValidISODate(undefined)).toBe(false)
++  })
++})
++
++describe('instantes (hora)', () => {
++  it('currentHour y formatTime usan la zona del negocio', () => {
++    expect(currentHour(NIGHT_IN_LIMA)).toBe(21)
++    expect(formatTime(NIGHT_IN_LIMA)).toMatch(/9:30/)
++  })
++})
++
++describe('independencia de la zona horaria del equipo', () => {
++  it.each(['America/Lima', 'UTC', 'Asia/Tokyo', 'Pacific/Auckland', 'America/Los_Angeles'])(
++    'mismos resultados con TZ=%s',
++    (tz) => {
++      const previous = process.env.TZ
++      process.env.TZ = tz
++      try {
++        expect(todayLocal(NIGHT_IN_LIMA)).toBe('2026-11-08')
++        expect(addDaysISO('2026-11-08', 15)).toBe('2026-11-23')
++        expect(formatDate('2026-11-08')).toMatch(/08/)
++        expect(daysUntil('2026-11-15', NIGHT_IN_LIMA)).toBe(7)
++      } finally {
++        process.env.TZ = previous
++      }
++    },
++  )
++})
+diff --git a/src/lib/errors.js b/src/lib/errors.js
+new file mode 100644
+index 0000000..7a7dfaa
+--- /dev/null
++++ b/src/lib/errors.js
+@@ -0,0 +1,6 @@
++/** Extrae un mensaje legible de un error de Axios/FastAPI o de un Error común. */
++export const getErrorMessage = (error, fallback = 'Ocurrió un error inesperado.') => {
++  const detail = error?.response?.data?.detail
++  if (typeof detail === 'string' && detail) return detail
++  return error?.message || fallback
++}
+diff --git a/src/lib/format.js b/src/lib/format.js
+new file mode 100644
+index 0000000..cc5bbb5
+--- /dev/null
++++ b/src/lib/format.js
+@@ -0,0 +1,13 @@
++export const formatSoles = (value, decimals = 2) =>
++  new Intl.NumberFormat('es-PE', {
++    style: 'currency',
++    currency: 'PEN',
++    minimumFractionDigits: decimals,
++    maximumFractionDigits: decimals,
++  }).format(value)
++
++export const formatNumber = (value, decimals = 0) =>
++  new Intl.NumberFormat('es-PE', {
++    minimumFractionDigits: decimals,
++    maximumFractionDigits: decimals,
++  }).format(value)
+diff --git a/src/lib/inventory.js b/src/lib/inventory.js
+new file mode 100644
+index 0000000..76819de
+--- /dev/null
++++ b/src/lib/inventory.js
+@@ -0,0 +1,30 @@
++import { categories, expiryStatus } from '../config/domain'
++import { daysUntil } from './dates'
++
++/**
++ * Añade `daysLeft` y `status` calculados a partir de la fecha de vencimiento.
++ * Se recalculan al leer, así nunca quedan desactualizados ni dependen de que
++ * el backend los envíe.
++ */
++export const withExpiry = (lot, now = new Date()) => {
++  const daysLeft = daysUntil(lot.expiry, now)
++  return { ...lot, daysLeft, status: expiryStatus(daysLeft) }
++}
++
++export const summarizeRecommendations = (items) => ({
++  count: items.length,
++  units: items.reduce((sum, item) => sum + item.quantity, 0),
++  total: items.reduce((sum, item) => sum + item.total, 0),
++  avgCsl: items.reduce((sum, item) => sum + item.csl, 0) / (items.length || 1),
++})
++
++export const buildCategoryStock = (skus) =>
++  categories.map((category) => {
++    const items = skus.filter((sku) => sku.category === category.name)
++    return {
++      ...category,
++      units: items.reduce((sum, sku) => sum + sku.stock, 0),
++      value: items.reduce((sum, sku) => sum + sku.stock * sku.cost, 0),
++      skus: items.length,
++    }
++  })
+diff --git a/src/lib/inventory.test.js b/src/lib/inventory.test.js
+new file mode 100644
+index 0000000..2b2a769
+--- /dev/null
++++ b/src/lib/inventory.test.js
+@@ -0,0 +1,58 @@
++import { describe, expect, it } from 'vitest'
++import { EXPIRY_THRESHOLDS, expiryMeta, expiryStatus } from '../config/domain'
++import { buildCategoryStock, summarizeRecommendations, withExpiry } from './inventory'
++
++const NOW = new Date('2026-11-09T02:30:00Z') // 8-nov, 21:30 en Lima
++
++describe('semáforo de vencimiento (única fuente de verdad)', () => {
++  it.each([
++    [-3, 'critical'],
++    [0, 'critical'],
++    [EXPIRY_THRESHOLDS.critical, 'critical'],
++    [EXPIRY_THRESHOLDS.critical + 1, 'warning'],
++    [EXPIRY_THRESHOLDS.warning, 'warning'],
++    [EXPIRY_THRESHOLDS.warning + 1, 'ok'],
++  ])('%i días → %s', (days, status) => {
++    expect(expiryStatus(days)).toBe(status)
++    expect(expiryMeta(days).tone).toBe(status)
++  })
++})
++
++describe('withExpiry', () => {
++  it('deriva daysLeft y status de la fecha de vencimiento', () => {
++    expect(withExpiry({ expiry: '2026-11-12' }, NOW)).toMatchObject({ daysLeft: 4, status: 'critical' })
++    expect(withExpiry({ expiry: '2026-11-20' }, NOW)).toMatchObject({ daysLeft: 12, status: 'warning' })
++    expect(withExpiry({ expiry: '2026-12-30' }, NOW)).toMatchObject({ daysLeft: 52, status: 'ok' })
++  })
++
++  it('ignora un daysLeft/status desactualizado que venga del servidor', () => {
++    const stale = { expiry: '2026-11-12', daysLeft: 99, status: 'ok' }
++    expect(withExpiry(stale, NOW)).toMatchObject({ daysLeft: 4, status: 'critical' })
++  })
++})
++
++describe('resúmenes', () => {
++  it('summarizeRecommendations', () => {
++    const summary = summarizeRecommendations([
++      { quantity: 10, total: 100, csl: 0.5 },
++      { quantity: 30, total: 300, csl: 0.7 },
++    ])
++    expect(summary).toMatchObject({ count: 2, units: 40, total: 400 })
++    expect(summary.avgCsl).toBeCloseTo(0.6)
++  })
++
++  it('summarizeRecommendations tolera lista vacía', () => {
++    expect(summarizeRecommendations([])).toEqual({ count: 0, units: 0, total: 0, avgCsl: 0 })
++  })
++
++  it('buildCategoryStock agrupa unidades y valor por categoría', () => {
++    const stock = buildCategoryStock([
++      { category: 'Lácteos', stock: 10, cost: 2 },
++      { category: 'Lácteos', stock: 5, cost: 4 },
++      { category: 'Embutidos', stock: 7, cost: 1 },
++    ])
++    const dairy = stock.find((item) => item.name === 'Lácteos')
++    expect(dairy).toMatchObject({ units: 15, value: 40, skus: 2 })
++    expect(stock.find((item) => item.name === 'Carnes frías').units).toBe(0)
++  })
++})
+diff --git a/src/pages/Alertas.jsx b/src/pages/Alertas.jsx
+index 48fe789..3c7233a 100644
+--- a/src/pages/Alertas.jsx
++++ b/src/pages/Alertas.jsx
+@@ -14,21 +14,22 @@ import {
+   ShoppingCart,
+   TriangleAlert,
+ } from 'lucide-react'
++import { useAlerts } from '../context/AlertsContext'
++import { useAuth } from '../context/AuthContext'
+ import { useToast } from '../context/ToastContext'
+-import {
+-  alerts,
+-  formatDate,
+-  formatNumber,
+-  formatSoles,
+-  recommendationSummary,
+-  todayISO,
+-} from '../data/mockData'
++import { useResource } from '../hooks/useResource'
++import { formatDate, todayLocal } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatNumber, formatSoles } from '../lib/format'
++import { summarizeRecommendations } from '../lib/inventory'
++import { fetchRecommendations } from '../services/api'
+ import { cn, downloadCsv } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+ import Badge from '../components/ui/Badge'
+ import Card from '../components/ui/Card'
+ import Modal from '../components/ui/Modal'
++import { PageError, PageLoading } from '../components/ui/ResourceBoundary'
+ 
+ const severityStyle = {
+   critical: {
+@@ -58,13 +59,30 @@ const filterTabs = [
+ ]
+ 
+ export default function Alertas() {
++  const { alerts, ready, error, reload } = useAlerts()
++  if (!ready) {
++    return error ? <PageError error={error} onRetry={reload} /> : <PageLoading label="Cargando alertas…" />
++  }
++  return <AlertasView alerts={alerts} />
++}
++
++function AlertasView({ alerts }) {
+   const { push } = useToast()
++  const { can } = useAuth()
++  const { resolve: resolveAlert } = useAlerts()
++  // El resumen de reposición solo se pide si el rol puede ver órdenes.
++  const orders = useResource(fetchRecommendations, [], { enabled: can('orders:read') })
++  const recommendationSummary = useMemo(
++    () => (orders.data ? summarizeRecommendations(orders.data) : null),
++    [orders.data],
++  )
+   const [tab, setTab] = useState('all')
+-  const [resolved, setResolved] = useState(() => new Set())
++  const [resolvedCount, setResolvedCount] = useState(0)
+   const [configOpen, setConfigOpen] = useState(false)
+   const [thresholds, setThresholds] = useState({ critical: 7, warning: 14, csl: 60 })
+ 
+-  const active = alerts.filter((alert) => !resolved.has(alert.id))
++  // La lista del servidor ya excluye las alertas resueltas.
++  const active = alerts
+ 
+   const counts = useMemo(
+     () => ({
+@@ -84,14 +102,19 @@ export default function Alertas() {
+     return active
+   }, [active, tab])
+ 
+-  const resolve = (alert) => {
+-    setResolved((current) => new Set([...current, alert.id]))
+-    push(`${alert.product} marcado como atendido.`, 'success', 'Alerta resuelta')
++  const resolve = async (alert) => {
++    try {
++      await resolveAlert(alert.id)
++      setResolvedCount((count) => count + 1)
++      push(`${alert.product} marcado como atendido.`, 'success', 'Alerta resuelta')
++    } catch (error) {
++      push(getErrorMessage(error, 'No se pudo resolver la alerta.'), 'error')
++    }
+   }
+ 
+   const exportAlerts = () => {
+     downloadCsv(
+-      `alertas-${todayISO}.csv`,
++      `alertas-${todayLocal()}.csv`,
+       active.map((alert) => [
+         alert.id,
+         alert.type,
+@@ -254,8 +277,8 @@ export default function Alertas() {
+                 </span>
+                 <p className="text-sm font-bold text-ink-800">Sin alertas en esta categoría</p>
+                 <p className="mt-1 text-xs text-ink-500">
+-                  {resolved.size > 0
+-                    ? `Has atendido ${resolved.size} alertas. El almacén se mantiene bajo control.`
++                  {resolvedCount > 0
++                    ? `Has atendido ${resolvedCount} alertas. El almacén se mantiene bajo control.`
+                     : 'El almacén se mantiene bajo control.'}
+                 </p>
+               </Card>
+@@ -301,9 +324,9 @@ export default function Alertas() {
+               {[
+                 { label: 'Vencimiento', value: counts.expiring, tone: 'bg-rose-500' },
+                 { label: 'Stock bajo', value: counts.stock, tone: 'bg-amber-400' },
+-                { label: 'Atendidas', value: resolved.size, tone: 'bg-emerald-500' },
++                { label: 'Atendidas', value: resolvedCount, tone: 'bg-emerald-500' },
+               ].map((item) => {
+-                const total = Math.max(1, counts.expiring + counts.stock + resolved.size)
++                const total = Math.max(1, counts.expiring + counts.stock + resolvedCount)
+                 return (
+                   <div key={item.label}>
+                     <div className="flex items-center justify-between text-[11px]">
+@@ -319,6 +342,7 @@ export default function Alertas() {
+             </div>
+           </Card>
+ 
++          {recommendationSummary && (
+           <div className="rounded-2xl border border-brand-200 bg-gradient-to-br from-brand-950 to-teal-900 p-5 text-white shadow-lift">
+             <div className="flex items-center gap-2">
+               <ShoppingCart size={16} className="text-brand-300" />
+@@ -336,6 +360,7 @@ export default function Alertas() {
+               <ArrowRight size={13} />
+             </Link>
+           </div>
++          )}
+         </div>
+       </div>
+ 
+diff --git a/src/pages/Auditoria.jsx b/src/pages/Auditoria.jsx
+index 03543d8..3557189 100644
+--- a/src/pages/Auditoria.jsx
++++ b/src/pages/Auditoria.jsx
+@@ -16,8 +16,11 @@ import {
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+ import { useToast } from '../context/ToastContext'
+-import { formatNumber, inferenceLogs, modelComparison, serverStats } from '../data/mockData'
+-import { retrainModel } from '../services/api'
++import { useResource } from '../hooks/useResource'
++import { formatTime } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatNumber } from '../lib/format'
++import { fetchAudit, retrainModel } from '../services/api'
+ import { cn, downloadCsv } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+@@ -25,23 +28,33 @@ import Badge from '../components/ui/Badge'
+ import Card from '../components/ui/Card'
+ import Modal from '../components/ui/Modal'
+ import WapeChart from '../components/charts/WapeChart'
++import ResourceBoundary from '../components/ui/ResourceBoundary'
+ 
+-const quality = [
+-  { label: 'Cobertura backend · PyTest', value: 87, target: 85, tone: 'bg-brand-500' },
+-  { label: 'Cobertura frontend · Jest', value: 86, target: 85, tone: 'bg-sky-500' },
+-  { label: 'Vulnerabilidades críticas OWASP', value: 0, target: 0, tone: 'bg-emerald-500' },
+-]
++// Umbral de desviación (WAPE %) a partir del cual se recomienda reentrenar.
++const WAPE_THRESHOLD = 12
+ 
+ export default function Auditoria() {
++  const resource = useResource(fetchAudit)
++  return (
++    <ResourceBoundary resource={resource} label="Cargando auditoría del modelo…">
++      {(audit) => <AuditoriaView audit={audit} />}
++    </ResourceBoundary>
++  )
++}
++
++function AuditoriaView({ audit }) {
++  const { serverStats, model, forecastHistory, quality } = audit
++  const modelComparison = model.comparison
++  const currentWape = forecastHistory.length ? forecastHistory[forecastHistory.length - 1].wape : null
+   const { user } = useAuth()
+   const { push } = useToast()
+-  const [logs, setLogs] = useState(inferenceLogs)
+-  const [version, setVersion] = useState(serverStats.modelVersion)
+-  const [lastTraining, setLastTraining] = useState(serverStats.lastTraining)
++  const [logs, setLogs] = useState(audit.inferenceLogs)
++  const [version, setVersion] = useState(model.version)
++  const [lastTraining, setLastTraining] = useState(model.lastTraining)
+   const [loading, setLoading] = useState(false)
+   const [confirmOpen, setConfirmOpen] = useState(false)
+ 
+-  const bestWape = useMemo(() => Math.min(...modelComparison.map((model) => model.wape)), [])
++  const bestWape = useMemo(() => Math.min(...modelComparison.map((item) => item.wape)), [modelComparison])
+   const isAdmin = user?.role === 'Administrador'
+ 
+   const runRetrain = async () => {
+@@ -49,7 +62,7 @@ export default function Auditoria() {
+     try {
+       const result = await retrainModel()
+       setVersion(result.version)
+-      setLastTraining('Hoy · ' + new Date().toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }))
++      setLastTraining(`Hoy · ${formatTime(new Date())}`)
+       setLogs((current) => [
+         {
+           id: `INF-${1100 + current.length}`,
+@@ -68,7 +81,7 @@ export default function Auditoria() {
+         'Reentrenamiento completado',
+       )
+     } catch (error) {
+-      push(error.message || 'No se pudo reentrenar el modelo.', 'error')
++      push(getErrorMessage(error, 'No se pudo reentrenar el modelo.'), 'error')
+     } finally {
+       setLoading(false)
+     }
+@@ -247,10 +260,10 @@ export default function Auditoria() {
+             <div className="mt-4 space-y-2.5 text-[11px]">
+               {[
+                 ['Versión', version],
+-                ['Algoritmo', 'XGBoost Regressor'],
++                ['Algoritmo', model.algorithm ?? '—'],
+                 ['Entrenamiento', lastTraining],
+-                ['Filas del dataset', `${formatNumber(serverStats.datasetRows)} líneas`],
+-                ['Partición', '70 / 15 / 15 temporal'],
++                ['Filas del dataset', `${formatNumber(model.datasetRows)} líneas`],
++                ['Partición', model.split ?? '—'],
+               ].map(([label, value]) => (
+                 <div key={label} className="flex items-center justify-between gap-3 border-b border-slate-100 pb-2 last:border-0 last:pb-0">
+                   <span className="text-ink-400">{label}</span>
+@@ -259,18 +272,28 @@ export default function Auditoria() {
+               ))}
+             </div>
+ 
+-            <div className="mt-4 rounded-xl bg-slate-50 p-3">
+-              <div className="flex items-center justify-between text-[10px]">
+-                <span className="font-semibold text-ink-500">WAPE actual vs. umbral 12 %</span>
+-                <span className="font-bold text-brand-700">8,4 %</span>
+-              </div>
+-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
+-                <div className="h-full rounded-full bg-gradient-to-r from-brand-500 to-emerald-400" style={{ width: '70%' }} />
++            {currentWape !== null && (
++              <div className="mt-4 rounded-xl bg-slate-50 p-3">
++                <div className="flex items-center justify-between text-[10px]">
++                  <span className="font-semibold text-ink-500">WAPE actual vs. umbral {WAPE_THRESHOLD} %</span>
++                  <span className="font-bold text-brand-700">{formatNumber(currentWape, 1)} %</span>
++                </div>
++                <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200">
++                  <div
++                    className="h-full rounded-full bg-gradient-to-r from-brand-500 to-emerald-400"
++                    style={{ width: `${Math.min(100, (currentWape / WAPE_THRESHOLD) * 100)}%` }}
++                  />
++                </div>
++                <p className="mt-1.5 text-[10px] text-ink-400">
++                  {currentWape < WAPE_THRESHOLD
++                    ? `Margen de ${formatNumber(WAPE_THRESHOLD - currentWape, 1)} puntos antes del reentrenamiento automático.`
++                    : 'Por encima del umbral: se recomienda reentrenar el modelo.'}
++                </p>
+               </div>
+-              <p className="mt-1.5 text-[10px] text-ink-400">Margen de 3,6 puntos antes del reentrenamiento automático.</p>
+-            </div>
++            )}
+           </Card>
+ 
++          {quality?.length > 0 && (
+           <Card className="p-5">
+             <h2 className="text-sm font-bold text-ink-950">Calidad del software</h2>
+             <div className="mt-4 space-y-3.5">
+@@ -289,11 +312,14 @@ export default function Auditoria() {
+                 </div>
+               ))}
+             </div>
+-            <div className="mt-4 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] leading-relaxed text-emerald-800">
+-              <ShieldCheck size={15} className="mt-0.5 shrink-0" />
+-              Sin vulnerabilidades críticas abiertas según OWASP API Security Top 10.
+-            </div>
++            {quality.find((item) => item.label.includes('OWASP'))?.value === 0 && (
++              <div className="mt-4 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-[10px] leading-relaxed text-emerald-800">
++                <ShieldCheck size={15} className="mt-0.5 shrink-0" />
++                Sin vulnerabilidades críticas abiertas según OWASP API Security Top 10.
++              </div>
++            )}
+           </Card>
++          )}
+         </div>
+       </div>
+ 
+@@ -306,13 +332,15 @@ export default function Auditoria() {
+                 Seguimiento del error real a 2 semanas contra las ventas registradas.
+               </p>
+             </div>
+-            <Badge tone="success">
+-              <CheckCircle2 size={12} />
+-              Bajo el umbral
+-            </Badge>
++            {currentWape !== null && (
++              <Badge tone={currentWape < WAPE_THRESHOLD ? 'success' : 'warning'}>
++                <CheckCircle2 size={12} />
++                {currentWape < WAPE_THRESHOLD ? 'Bajo el umbral' : 'Sobre el umbral'}
++              </Badge>
++            )}
+           </div>
+           <div className="mt-4">
+-            <WapeChart height={270} />
++            <WapeChart data={forecastHistory} height={270} />
+           </div>
+         </Card>
+ 
+@@ -480,7 +508,7 @@ export default function Auditoria() {
+             </div>
+             <div className="rounded-xl border border-slate-100 p-3">
+               <p className="text-[10px] uppercase tracking-wide text-ink-400">Registros disponibles</p>
+-              <p className="mt-1 font-semibold text-ink-800">{formatNumber(serverStats.datasetRows)}</p>
++              <p className="mt-1 font-semibold text-ink-800">{formatNumber(model.datasetRows)}</p>
+             </div>
+           </div>
+           <div className="flex items-center gap-2 rounded-xl bg-slate-50 p-3 text-[10px] text-ink-500">
+diff --git a/src/pages/Dashboard.jsx b/src/pages/Dashboard.jsx
+index bc94481..7945eef 100644
+--- a/src/pages/Dashboard.jsx
++++ b/src/pages/Dashboard.jsx
+@@ -13,20 +13,22 @@ import {
+   Target,
+   TrendingDown,
+   TrendingUp,
++  TriangleAlert,
+   Warehouse,
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
++import { useResource } from '../hooks/useResource'
++import { currentHour, formatDate, formatTime } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatNumber, formatSoles } from '../lib/format'
++import { buildCategoryStock, summarizeRecommendations } from '../lib/inventory'
+ import {
+-  dashboardKpis,
+-  formatDate,
+-  formatNumber,
+-  formatSoles,
+-  getForecast,
+-  lots,
+-  recommendations,
+-  recommendationSummary,
+-  skus,
+-} from '../data/mockData'
++  fetchDashboard,
++  fetchForecast,
++  fetchInventory,
++  fetchModelInfo,
++  fetchRecommendations,
++} from '../services/api'
+ import { cn } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+@@ -37,10 +39,12 @@ import ExpiryBadge from '../components/ui/ExpiryBadge'
+ import ForecastChart from '../components/charts/ForecastChart'
+ import WeeklyTrendChart from '../components/charts/WeeklyTrendChart'
+ import CategoryDonut from '../components/charts/CategoryDonut'
++import EmptyState from '../components/ui/EmptyState'
++import ResourceBoundary from '../components/ui/ResourceBoundary'
+ 
+ const priorityTone = { alta: 'critical', media: 'warning', baja: 'neutral' }
+ 
+-const kpiCards = [
++const buildKpiCards = (dashboardKpis) => [
+   {
+     key: 'fillRate',
+     label: 'Fill Rate',
+@@ -109,14 +113,36 @@ const kpiCards = [
+ ]
+ 
+ export default function Dashboard() {
++  const summary = useResource(fetchDashboard)
++  const inventory = useResource(fetchInventory)
++  return (
++    <ResourceBoundary resources={[summary, inventory]} label="Cargando panel general…">
++      {(dashboard, { skus, lots }) => <DashboardView dashboard={dashboard} skus={skus} lots={lots} />}
++    </ResourceBoundary>
++  )
++}
++
++function DashboardView({ dashboard, skus, lots }) {
+   const { user, can } = useAuth()
+   const navigate = useNavigate()
+-  const [activeSku, setActiveSku] = useState('EMB-001')
++  const [activeSku, setActiveSku] = useState(skus[0]?.sku ?? '')
+ 
+-  const forecast = useMemo(() => getForecast(activeSku, 14), [activeSku])
++  // Datos secundarios: no bloquean el panel y respetan los permisos del rol.
++  const canForecast = can('forecast:read')
++  const forecastRes = useResource(() => fetchForecast(activeSku, 14), [activeSku], {
++    enabled: canForecast && Boolean(activeSku),
++  })
++  const modelRes = useResource(fetchModelInfo, [], { enabled: canForecast })
++  const ordersRes = useResource(fetchRecommendations, [], { enabled: can('orders:read') })
++
++  const forecast = forecastRes.data
++  const recommendations = ordersRes.data ?? []
++  const recommendationSummary = useMemo(() => summarizeRecommendations(recommendations), [recommendations])
++  const kpiCards = useMemo(() => buildKpiCards(dashboard.kpis), [dashboard.kpis])
++  const categoryStock = useMemo(() => buildCategoryStock(skus), [skus])
+   const criticalLots = lots.filter((lot) => lot.status === 'critical')
+   const preview = recommendations.slice(0, 5)
+-  const hour = new Date().getHours()
++  const hour = currentHour()
+   const greeting = hour < 12 ? 'Buenos días' : hour < 19 ? 'Buenas tardes' : 'Buenas noches'
+ 
+   return (
+@@ -129,7 +155,7 @@ export default function Dashboard() {
+           <>
+             <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[11px] font-semibold text-ink-500 shadow-sm">
+               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+-              Actualizado hace 12 min
++              Actualizado {formatTime(dashboard.updatedAt)}
+             </span>
+             <Button
+               as={Link}
+@@ -209,19 +235,50 @@ export default function Dashboard() {
+             </div>
+           </div>
+ 
+-          <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px]">
+-            <span className="font-semibold text-ink-700">{forecast.sku.name}</span>
+-            <span className="text-ink-400">WAPE {forecast.metrics.wape} %</span>
+-            <span className="text-ink-400">MAE {forecast.metrics.mae} unid.</span>
+-            <span className="text-ink-400">R² {forecast.metrics.r2}</span>
+-            <Badge tone="success" dot className="ml-auto">
+-              XGBoost v1.4.2
+-            </Badge>
+-          </div>
++          {forecast ? (
++            <>
++              <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[11px]">
++                <span className="font-semibold text-ink-700">{forecast.sku.name}</span>
++                <span className="text-ink-400">WAPE {forecast.metrics.wape} %</span>
++                <span className="text-ink-400">MAE {forecast.metrics.mae} unid.</span>
++                <span className="text-ink-400">R² {forecast.metrics.r2}</span>
++                {modelRes.data && (
++                  <Badge tone="success" dot className="ml-auto">
++                    {modelRes.data.version}
++                  </Badge>
++                )}
++              </div>
+ 
+-          <div className="mt-2">
+-            <ForecastChart forecast={forecast} height={296} />
+-          </div>
++              <div className={cn('mt-2 transition-opacity', forecastRes.loading && 'opacity-50')}>
++                <ForecastChart forecast={forecast} height={296} />
++              </div>
++            </>
++          ) : (
++            <div className="mt-4">
++              {!canForecast ? (
++                <EmptyState
++                  icon={TrendingUp}
++                  title="Pronósticos no disponibles para tu rol"
++                  description="Consulta con un administrador si necesitas acceso a las proyecciones de demanda."
++                />
++              ) : forecastRes.error ? (
++                <EmptyState
++                  icon={TriangleAlert}
++                  title="No se pudo cargar el pronóstico"
++                  description={getErrorMessage(forecastRes.error)}
++                  action={
++                    <Button size="sm" variant="secondary" onClick={forecastRes.reload}>
++                      Reintentar
++                    </Button>
++                  }
++                />
++              ) : (
++                <div role="status" className="grid h-[300px] place-items-center text-xs font-semibold text-ink-400">
++                  Calculando pronóstico…
++                </div>
++              )}
++            </div>
++          )}
+         </Card>
+ 
+         <Card className="flex flex-col p-5 xl:col-span-4">
+@@ -278,7 +335,7 @@ export default function Dashboard() {
+             </Badge>
+           </div>
+           <div className="mt-4">
+-            <WeeklyTrendChart height={256} />
++            <WeeklyTrendChart data={dashboard.weeklyKpis} height={256} />
+           </div>
+         </Card>
+ 
+@@ -291,7 +348,7 @@ export default function Dashboard() {
+             <Boxes size={18} className="text-ink-300" />
+           </div>
+           <div className="mt-3">
+-            <CategoryDonut height={198} />
++            <CategoryDonut data={categoryStock} height={198} />
+           </div>
+           <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3.5 py-2.5 text-xs">
+             <span className="text-ink-500">Valorizado a costo</span>
+@@ -311,10 +368,16 @@ export default function Dashboard() {
+             <Sparkles size={21} />
+           </span>
+           <div className="min-w-0 flex-1">
+-            <p className="text-sm font-bold">La política asimétrica está funcionando</p>
++            <p className="text-sm font-bold">
++              {dashboard.kpis.wasteCost.delta < 0 && dashboard.kpis.fillRate.value >= dashboard.kpis.fillRate.target
++                ? 'Mermas a la baja con nivel de servicio en meta'
++                : 'Revisa el equilibrio entre mermas y nivel de servicio'}
++            </p>
+             <p className="mt-1 text-xs leading-relaxed text-white/60">
+-              El costo de mermas se redujo <strong className="text-brand-200">18,4 %</strong> frente al método
+-              estático, mientras el Fill Rate subió a <strong className="text-brand-200">94,2 %</strong>. Mantén la
++              El costo de mermas varió{' '}
++              <strong className="text-brand-200">{formatNumber(dashboard.kpis.wasteCost.delta, 1)} %</strong> respecto
++              al periodo anterior y el Fill Rate se ubica en{' '}
++              <strong className="text-brand-200">{formatNumber(dashboard.kpis.fillRate.value, 1)} %</strong>. Mantén la
+               revisión semanal de ROP y stock de seguridad.
+             </p>
+           </div>
+@@ -325,7 +388,7 @@ export default function Dashboard() {
+         </div>
+       </div>
+ 
+-      {can('orders:read') && (
++      {can('orders:read') && ordersRes.data && (
+         <Card className="overflow-hidden">
+           <div className="flex flex-col gap-3 border-b border-slate-100 p-5 sm:flex-row sm:items-center sm:justify-between">
+           <div>
+diff --git a/src/pages/Inventario.jsx b/src/pages/Inventario.jsx
+index 3cfca88..b88006d 100644
+--- a/src/pages/Inventario.jsx
++++ b/src/pages/Inventario.jsx
+@@ -16,20 +16,12 @@ import {
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+ import { useToast } from '../context/ToastContext'
+-import {
+-  addDays,
+-  categories,
+-  categoryMeta,
+-  expiryMeta,
+-  formatDate,
+-  formatNumber,
+-  formatSoles,
+-  lots,
+-  skuById,
+-  skus,
+-  toISODate,
+-  todayISO,
+-} from '../data/mockData'
++import { categories, categoryMeta, expiryMeta } from '../config/domain'
++import { useResource } from '../hooks/useResource'
++import { addDaysISO, daysUntil, formatDate, isValidISODate, todayLocal } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatNumber, formatSoles } from '../lib/format'
++import { createLot, fetchInventory } from '../services/api'
+ import { cn, downloadCsv } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+@@ -37,15 +29,20 @@ import Badge from '../components/ui/Badge'
+ import Card from '../components/ui/Card'
+ import Modal from '../components/ui/Modal'
+ import ExpiryBadge from '../components/ui/ExpiryBadge'
++import EmptyState from '../components/ui/EmptyState'
++import ResourceBoundary from '../components/ui/ResourceBoundary'
+ 
+-const initialForm = {
+-  sku: 'EMB-001',
+-  code: '',
+-  production: todayISO,
+-  expiry: toISODate(addDays(15)),
+-  quantity: '',
+-  location: 'Cámara A · Rack 1',
+-  temperature: '-2.0',
++const makeInitialForm = (skus) => {
++  const today = todayLocal()
++  return {
++    sku: skus[0]?.sku ?? '',
++    code: '',
++    production: today,
++    expiry: addDaysISO(today, 15),
++    quantity: '',
++    location: 'Cámara A · Rack 1',
++    temperature: '-2.0',
++  }
+ }
+ 
+ const locations = [
+@@ -68,6 +65,27 @@ const statusOptions = [
+ ]
+ 
+ export default function Inventario() {
++  const inventory = useResource(fetchInventory)
++  return (
++    <ResourceBoundary resource={inventory} label="Cargando inventario…">
++      {({ skus, lots }) =>
++        skus.length ? (
++          <InventarioView skus={skus} lots={lots} />
++        ) : (
++          <Card>
++            <EmptyState
++              icon={Boxes}
++              title="El catálogo de SKU está vacío"
++              description="Registra productos en el catálogo para poder ingresar lotes."
++            />
++          </Card>
++        )
++      }
++    </ResourceBoundary>
++  )
++}
++
++function InventarioView({ skus, lots }) {
+   const { can } = useAuth()
+   const { push } = useToast()
+   const [lotList, setLotList] = useState(lots)
+@@ -76,8 +94,10 @@ export default function Inventario() {
+   const [status, setStatus] = useState('all')
+   const [registerOpen, setRegisterOpen] = useState(false)
+   const [detail, setDetail] = useState(null)
+-  const [form, setForm] = useState(initialForm)
++  const [form, setForm] = useState(() => makeInitialForm(skus))
+   const [formError, setFormError] = useState('')
++  const [submitting, setSubmitting] = useState(false)
++  const skuById = useMemo(() => new Map(skus.map((item) => [item.sku, item])), [skus])
+ 
+   const summary = useMemo(() => {
+     const units = lotList.reduce((sum, lot) => sum + lot.current, 0)
+@@ -116,51 +136,67 @@ export default function Inventario() {
+     setFormError('')
+   }
+ 
+-  const handleRegister = (event) => {
++  const handleRegister = async (event) => {
+     event.preventDefault()
+-    if (!form.code.trim()) {
++
++    const code = form.code.trim().toUpperCase()
++    const quantity = Number(form.quantity)
++    const temperature = Number(form.temperature)
++
++    if (!code) {
+       setFormError('Ingresa el código de lote para mantener la trazabilidad.')
+       return
+     }
+-    if (!form.quantity || Number(form.quantity) <= 0) {
+-      setFormError('La cantidad inicial debe ser mayor a cero.')
++    if (!Number.isInteger(quantity) || quantity <= 0) {
++      setFormError('La cantidad inicial debe ser un número entero mayor a cero.')
++      return
++    }
++    if (!isValidISODate(form.production) || !isValidISODate(form.expiry)) {
++      setFormError('Ingresa fechas de producción y vencimiento válidas.')
++      return
++    }
++    if (form.production > todayLocal()) {
++      setFormError('La fecha de producción no puede ser futura.')
+       return
+     }
+-    if (new Date(form.expiry) <= new Date(form.production)) {
++    if (form.expiry <= form.production) {
+       setFormError('La fecha de vencimiento debe ser posterior a la de producción.')
+       return
+     }
+-
+-    const daysLeft = Math.ceil(
+-      (new Date(`${form.expiry}T00:00:00`) - new Date(`${todayISO}T00:00:00`)) / 86_400_000,
+-    )
+-
+-    const newLot = {
+-      id: `LOT-${String(lotList.length + 1).padStart(3, '0')}-N`,
+-      sku: form.sku,
+-      product: selectedSku.name,
+-      category: selectedSku.category,
+-      code: form.code.trim().toUpperCase(),
+-      production: form.production,
+-      expiry: form.expiry,
+-      daysLeft,
+-      initial: Number(form.quantity),
+-      current: Number(form.quantity),
+-      location: form.location,
+-      temperature: Number(form.temperature),
+-      status: daysLeft <= 7 ? 'critical' : daysLeft <= 14 ? 'warning' : 'ok',
+-      unit: selectedSku.unit,
++    if (daysUntil(form.expiry) <= 0) {
++      setFormError('El lote ya está vencido y no puede ingresar como stock disponible.')
++      return
++    }
++    if (form.temperature === '' || !Number.isFinite(temperature)) {
++      setFormError('Ingresa una temperatura de cámara válida.')
++      return
+     }
+ 
+-    setLotList((current) => [newLot, ...current])
+-    setRegisterOpen(false)
+-    setForm(initialForm)
+-    push(`${newLot.product} · lote ${newLot.code} registrado correctamente.`, 'success', 'Lote ingresado')
++    setSubmitting(true)
++    try {
++      const created = await createLot({
++        sku: form.sku,
++        code,
++        production: form.production,
++        expiry: form.expiry,
++        quantity,
++        location: form.location,
++        temperature,
++      })
++      setLotList((current) => [created, ...current])
++      setRegisterOpen(false)
++      setForm(makeInitialForm(skus))
++      push(`${created.product} · lote ${created.code} registrado correctamente.`, 'success', 'Lote ingresado')
++    } catch (error) {
++      setFormError(getErrorMessage(error, 'No se pudo registrar el lote.'))
++    } finally {
++      setSubmitting(false)
++    }
+   }
+ 
+   const handleExport = () => {
+     downloadCsv(
+-      `inventario-lotes-${todayISO}.csv`,
++      `inventario-lotes-${todayLocal()}.csv`,
+       filtered.map((lot) => [
+         lot.sku,
+         lot.product,
+@@ -403,7 +439,7 @@ export default function Inventario() {
+             <Button variant="secondary" onClick={() => setRegisterOpen(false)}>
+               Cancelar
+             </Button>
+-            <Button type="submit" form="lot-form">
++            <Button type="submit" form="lot-form" loading={submitting}>
+               <Plus size={15} />
+               Registrar lote
+             </Button>
+diff --git a/src/pages/Login.jsx b/src/pages/Login.jsx
+index 1c930e7..e4b82b1 100644
+--- a/src/pages/Login.jsx
++++ b/src/pages/Login.jsx
+@@ -1,4 +1,4 @@
+-import { useMemo, useState } from 'react'
++import { useEffect, useMemo, useState } from 'react'
+ import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+ import {
+   ArrowRight,
+@@ -15,7 +15,9 @@ import {
+   TrendingUp,
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+-import { users } from '../data/mockData'
++import { useResource } from '../hooks/useResource'
++import { getErrorMessage } from '../lib/errors'
++import { fetchDemoUsers, isMockMode } from '../services/api'
+ import { cn } from '../lib/utils'
+ import Button from '../components/ui/Button'
+ 
+@@ -32,20 +34,34 @@ export default function Login() {
+   const location = useLocation()
+   const from = location.state?.from || '/'
+ 
+-  const [profile, setProfile] = useState(users[0].role)
+-  const [email, setEmail] = useState(users[0].email)
+-  const [password, setPassword] = useState('demo1234')
++  // Perfiles de demostración: solo existen en modo demo (VITE_USE_MOCK=true).
++  const demoUsers = useResource(fetchDemoUsers).data ?? []
++
++  const [profile, setProfile] = useState('')
++  const [email, setEmail] = useState('')
++  const [password, setPassword] = useState('')
+   const [showPassword, setShowPassword] = useState(false)
+   const [error, setError] = useState('')
+ 
+-  const selected = useMemo(() => users.find((user) => user.role === profile) || users[0], [profile])
++  // Al cargar los perfiles demo, precarga el primero (sin pisar lo que el usuario ya escribió).
++  useEffect(() => {
++    if (!demoUsers.length) return
++    setProfile((current) => current || demoUsers[0].role)
++    setEmail((current) => current || demoUsers[0].email)
++    setPassword((current) => current || demoUsers[0].demoPassword)
++  }, [demoUsers])
++
++  const selected = useMemo(
++    () => demoUsers.find((user) => user.role === profile) ?? null,
++    [demoUsers, profile],
++  )
+ 
+   if (isAuthenticated) return <Navigate to={from} replace />
+ 
+   const selectProfile = (user) => {
+     setProfile(user.role)
+     setEmail(user.email)
+-    setPassword('demo1234')
++    setPassword(user.demoPassword)
+     setError('')
+   }
+ 
+@@ -56,7 +72,7 @@ export default function Login() {
+       await login({ email, password, role: profile })
+       navigate(from, { replace: true })
+     } catch (err) {
+-      setError(err?.response?.data?.detail || err.message || 'No se pudo iniciar sesión.')
++      setError(getErrorMessage(err, 'No se pudo iniciar sesión.'))
+     }
+   }
+ 
+@@ -174,12 +190,13 @@ export default function Login() {
+             Ingresa con tu cuenta corporativa para gestionar el almacén frigorífico.
+           </p>
+ 
++          {demoUsers.length > 0 && (
+           <div className="mt-6">
+             <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-ink-400">
+               Perfil de demostración
+             </p>
+             <div className="grid grid-cols-2 gap-2">
+-              {users.map((user) => {
++              {demoUsers.map((user) => {
+                 const active = user.role === profile
+                 return (
+                   <button
+@@ -216,6 +233,7 @@ export default function Login() {
+               })}
+             </div>
+           </div>
++          )}
+ 
+           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+             <div>
+@@ -282,23 +300,25 @@ export default function Login() {
+             )}
+ 
+             <Button type="submit" size="lg" loading={loading} className="w-full">
+-              Ingresar como {selected.role}
++              {selected ? `Ingresar como ${selected.role}` : 'Ingresar'}
+               {!loading && <ArrowRight size={16} />}
+             </Button>
+           </form>
+ 
+-          <div className="mt-5 flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+-            <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-600" />
+-            <p className="text-[11px] leading-relaxed text-ink-500">
+-              <span className="font-semibold text-ink-700">Acceso demo:</span> cualquier contraseña de 4 o más
+-              caracteres es válida. La sesión se simula con JWT y permisos por rol (RF-01).
+-            </p>
+-          </div>
++          {isMockMode && (
++            <div className="mt-5 flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
++              <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-600" />
++              <p className="text-[11px] leading-relaxed text-ink-500">
++                <span className="font-semibold text-ink-700">Acceso demo:</span> cualquier contraseña de 4 o más
++                caracteres es válida. La sesión se simula con JWT y permisos por rol (RF-01).
++              </p>
++            </div>
++          )}
+ 
+           <p className="mt-8 text-center text-[10px] leading-relaxed text-ink-400">
+             Al continuar aceptas la política de protección de datos personales.
+             <br />
+-            Datos de demostración · Arequipa, 2026
++            {isMockMode ? 'Datos de demostración · Arequipa, 2026' : 'Arequipa, 2026'}
+           </p>
+         </div>
+       </section>
+diff --git a/src/pages/Pronosticos.jsx b/src/pages/Pronosticos.jsx
+index d3c6ec3..d9baf1e 100644
+--- a/src/pages/Pronosticos.jsx
++++ b/src/pages/Pronosticos.jsx
+@@ -16,21 +16,19 @@ import {
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+ import { useToast } from '../context/ToastContext'
+-import {
+-  formatDate,
+-  formatNumber,
+-  getForecast,
+-  modelComparison,
+-  serverStats,
+-  skus,
+-} from '../data/mockData'
+-import { fetchForecast } from '../services/api'
++import { useResource } from '../hooks/useResource'
++import { formatDate, formatTime } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatNumber } from '../lib/format'
++import { fetchForecast, fetchInventory, fetchModelInfo } from '../services/api'
+ import { cn, downloadCsv } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+ import Badge from '../components/ui/Badge'
+ import Card from '../components/ui/Card'
+ import ForecastChart from '../components/charts/ForecastChart'
++import EmptyState from '../components/ui/EmptyState'
++import ResourceBoundary, { PageError, PageLoading } from '../components/ui/ResourceBoundary'
+ 
+ const metricCards = [
+   { key: 'wape', label: 'WAPE', suffix: '%', icon: Gauge, tone: 'bg-brand-50 text-brand-600', hint: 'Meta < 10 %' },
+@@ -49,47 +47,77 @@ const features = [
+ ]
+ 
+ export default function Pronosticos() {
++  const inventory = useResource(fetchInventory)
++  const modelInfo = useResource(fetchModelInfo)
++  return (
++    <ResourceBoundary resources={[inventory, modelInfo]} label="Cargando catálogo y modelo…">
++      {({ skus }, model) =>
++        skus.length ? (
++          <PronosticosView skus={skus} model={model} />
++        ) : (
++          <Card>
++            <EmptyState
++              icon={TrendingUp}
++              title="No hay SKU para proyectar"
++              description="El catálogo está vacío. Registra productos para generar pronósticos."
++            />
++          </Card>
++        )
++      }
++    </ResourceBoundary>
++  )
++}
++
++function PronosticosView({ skus, model }) {
+   const { can } = useAuth()
+   const { push } = useToast()
+-  const [skuId, setSkuId] = useState('EMB-001')
++  const modelComparison = model.comparison
++  const [skuId, setSkuId] = useState(skus[0].sku)
+   const [horizon, setHorizon] = useState(14)
+-  const [forecast, setForecast] = useState(() => getForecast('EMB-001', 14))
+-  const [loading, setLoading] = useState(false)
+-  const [lastRun, setLastRun] = useState(new Date())
++  const [forecast, setForecast] = useState(null)
++  const [loading, setLoading] = useState(true)
++  const [loadError, setLoadError] = useState(null)
++  const [lastRun, setLastRun] = useState(null)
++  const [attempt, setAttempt] = useState(0)
+ 
+   useEffect(() => {
+     let active = true
+     setLoading(true)
++    setLoadError(null)
+     fetchForecast(skuId, horizon)
+       .then((data) => {
+         if (!active) return
+         setForecast(data)
+         setLastRun(new Date())
+       })
++      .catch((error) => {
++        if (active) setLoadError(error)
++      })
+       .finally(() => {
+         if (active) setLoading(false)
+       })
+     return () => {
+       active = false
+     }
+-  }, [skuId, horizon])
++  }, [skuId, horizon, attempt])
+ 
++  // La proyección se deriva de los propios datos (posiciones con pronóstico), no
++  // del `horizon` del estado: así nunca se desfasa mientras llega una respuesta.
+   const projection = useMemo(() => {
+-    const start = forecast.labels.length - horizon
+-    return forecast.labels.slice(start).map((label, index) => {
+-      const position = start + index
+-      const value = forecast.forecast[position]
+-      return {
++    if (!forecast) return []
++    return forecast.labels
++      .map((label, index) => ({
+         date: label,
+-        value,
+-        lower: forecast.lower[position],
+-        upper: forecast.upper[position],
+-      }
+-    })
+-  }, [forecast, horizon])
++        value: forecast.forecast[index],
++        lower: forecast.lower[index],
++        upper: forecast.upper[index],
++      }))
++      .filter((item) => item.value !== null && item.value !== undefined)
++  }, [forecast])
+ 
++  const projectedDays = projection.length
+   const totalProjected = projection.reduce((sum, item) => sum + (item.value || 0), 0)
+-  const averageProjected = totalProjected / (projection.length || 1)
++  const averageProjected = totalProjected / (projectedDays || 1)
+ 
+   const runForecast = async () => {
+     setLoading(true)
+@@ -103,7 +131,7 @@ export default function Pronosticos() {
+         'Inferencia completada',
+       )
+     } catch (error) {
+-      push(error.message || 'No se pudo ejecutar el pronóstico.', 'error')
++      push(getErrorMessage(error, 'No se pudo ejecutar el pronóstico.'), 'error')
+     } finally {
+       setLoading(false)
+     }
+@@ -118,6 +146,18 @@ export default function Pronosticos() {
+     push('Pronóstico exportado en formato CSV.', 'info', 'Archivo generado')
+   }
+ 
++  if (!forecast) {
++    return loadError ? (
++      <PageError
++        error={loadError}
++        title="No se pudo calcular el pronóstico"
++        onRetry={() => setAttempt((value) => value + 1)}
++      />
++    ) : (
++      <PageLoading label="Calculando pronóstico…" />
++    )
++  }
++
+   return (
+     <div className="space-y-6">
+       <PageHeader
+@@ -143,6 +183,21 @@ export default function Pronosticos() {
+         }
+       />
+ 
++      {loadError && (
++        <div
++          role="alert"
++          className="flex flex-col gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 sm:flex-row sm:items-center sm:justify-between"
++        >
++          <span>
++            No se pudo actualizar el pronóstico solicitado ({getErrorMessage(loadError)}). Se muestran los datos de{' '}
++            <strong>{forecast.sku.sku}</strong>.
++          </span>
++          <Button size="sm" variant="secondary" onClick={() => setAttempt((value) => value + 1)}>
++            Reintentar
++          </Button>
++        </div>
++      )}
++
+       <Card className="p-4">
+         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+           <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+@@ -194,14 +249,14 @@ export default function Pronosticos() {
+           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+             <span className="inline-flex items-center gap-1.5 text-ink-500">
+               <Database size={13} className="text-ink-400" />
+-              {formatNumber(serverStats.datasetRows)} filas históricas
++              {formatNumber(model.datasetRows)} filas históricas
+             </span>
+             <span className="inline-flex items-center gap-1.5 text-ink-500">
+               <Clock3 size={13} className="text-ink-400" />
+-              Última ejecución {lastRun.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}
++              Última ejecución {lastRun ? formatTime(lastRun) : '—'}
+             </span>
+             <Badge tone="success" dot>
+-              {serverStats.modelVersion}
++              {model.version}
+             </Badge>
+           </div>
+         </div>
+@@ -302,7 +357,7 @@ export default function Pronosticos() {
+           <Card className="p-5">
+             <div className="flex items-center justify-between">
+               <h2 className="text-sm font-bold text-ink-950">Resumen de la proyección</h2>
+-              <Badge tone="neutral">{horizon} d</Badge>
++              <Badge tone="neutral">{projectedDays} d</Badge>
+             </div>
+             <div className="mt-4 grid grid-cols-2 gap-3">
+               <div className="rounded-xl bg-slate-50 p-3">
+@@ -390,7 +445,7 @@ export default function Pronosticos() {
+               </div>
+               <div className="rounded-xl border border-slate-100 p-3">
+                 <p className="text-[10px] uppercase tracking-wide text-ink-400">Último reentrenamiento</p>
+-                <p className="mt-1 font-semibold text-ink-800">{serverStats.lastTraining}</p>
++                <p className="mt-1 font-semibold text-ink-800">{model.lastTraining}</p>
+               </div>
+             </div>
+           </Card>
+@@ -402,10 +457,10 @@ export default function Pronosticos() {
+             </div>
+             <p className="mt-2 text-[11px] leading-relaxed text-white/60">
+               La demanda proyectada de <strong className="text-white">{forecast.sku.name}</strong> es de{' '}
+-              <strong className="text-brand-200">{formatNumber(totalProjected)} unidades</strong> en {horizon} días.
+-              {totalProjected > forecast.sku.avgDaily * horizon * 1.08
++              <strong className="text-brand-200">{formatNumber(totalProjected)} unidades</strong> en {projectedDays} días.
++              {totalProjected > forecast.sku.avgDaily * projectedDays * 1.08
+                 ? ' Se observa una presión al alza: conviene adelantar el pedido.'
+-                : totalProjected < forecast.sku.avgDaily * horizon * 0.92
++                : totalProjected < forecast.sku.avgDaily * projectedDays * 0.92
+                   ? ' La proyección está por debajo del promedio: evita compras en exceso.'
+                   : ' La proyección se mantiene alineada al promedio histórico del SKU.'}
+             </p>
+diff --git a/src/pages/Reposicion.jsx b/src/pages/Reposicion.jsx
+index 6111b13..6379c7d 100644
+--- a/src/pages/Reposicion.jsx
++++ b/src/pages/Reposicion.jsx
+@@ -13,25 +13,35 @@ import {
+ } from 'lucide-react'
+ import { useAuth } from '../context/AuthContext'
+ import { useToast } from '../context/ToastContext'
+-import {
+-  formatDate,
+-  formatSoles,
+-  recommendations,
+-  recommendationSummary,
+-} from '../data/mockData'
+-import { approveOrderSuggestions } from '../services/api'
++import { useResource } from '../hooks/useResource'
++import { formatDate } from '../lib/dates'
++import { getErrorMessage } from '../lib/errors'
++import { formatSoles } from '../lib/format'
++import { summarizeRecommendations } from '../lib/inventory'
++import { approveOrderSuggestions, fetchRecommendations } from '../services/api'
+ import { cn, downloadCsv } from '../lib/utils'
+ import PageHeader from '../components/ui/PageHeader'
+ import Button from '../components/ui/Button'
+ import Badge from '../components/ui/Badge'
+ import Card from '../components/ui/Card'
+ import Modal from '../components/ui/Modal'
++import ResourceBoundary from '../components/ui/ResourceBoundary'
+ 
+ const priorityTone = { alta: 'critical', media: 'warning', baja: 'neutral' }
+ 
+ export default function Reposicion() {
++  const resource = useResource(fetchRecommendations)
++  return (
++    <ResourceBoundary resource={resource} label="Calculando sugerencias de reposición…">
++      {(recommendations) => <ReposicionView recommendations={recommendations} />}
++    </ResourceBoundary>
++  )
++}
++
++function ReposicionView({ recommendations }) {
+   const { can } = useAuth()
+   const { push } = useToast()
++  const recommendationSummary = useMemo(() => summarizeRecommendations(recommendations), [recommendations])
+   const [selected, setSelected] = useState(() => new Set(recommendations.map((item) => item.id)))
+   const [approved, setApproved] = useState(() => new Set())
+   const [confirmOpen, setConfirmOpen] = useState(false)
+@@ -75,7 +85,7 @@ export default function Reposicion() {
+         'Reposición aprobada',
+       )
+     } catch (error) {
+-      push(error.message || 'No se pudieron aprobar las órdenes.', 'error')
++      push(getErrorMessage(error, 'No se pudieron aprobar las órdenes.'), 'error')
+     } finally {
+       setLoading(false)
+     }
+diff --git a/src/pages/pages.smoke.test.jsx b/src/pages/pages.smoke.test.jsx
+new file mode 100644
+index 0000000..bb47167
+--- /dev/null
++++ b/src/pages/pages.smoke.test.jsx
+@@ -0,0 +1,102 @@
++import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
++import { MemoryRouter } from 'react-router-dom'
++import { describe, expect, it } from 'vitest'
++import App from '../App'
++import { AuthProvider } from '../context/AuthContext'
++import { ToastProvider } from '../context/ToastContext'
++import { users } from '../services/mock/mockData'
++
++const renderAt = (path, role = 'Administrador') => {
++  if (role) {
++    const user = users.find((item) => item.role === role)
++    localStorage.setItem('frio.auth', JSON.stringify({ token: 'test', user }))
++  }
++  return render(
++    <MemoryRouter initialEntries={[path]}>
++      <AuthProvider>
++        <ToastProvider>
++          <App />
++        </ToastProvider>
++      </AuthProvider>
++    </MemoryRouter>,
++  )
++}
++
++const WAIT = { timeout: 4000 }
++
++// Cada texto solo aparece cuando la vista ya recibió sus datos (no mientras carga).
++describe('las páginas cargan sus datos a través de la capa de servicios', () => {
++  it('Panel general', async () => {
++    renderAt('/')
++    expect(await screen.findByRole('heading', { name: 'Lotes críticos' }, WAIT)).toBeInTheDocument()
++    expect(await screen.findByText(/Actualizado \d{1,2}:\d{2}/, {}, WAIT)).toBeInTheDocument()
++    // 3 gráficos: pronóstico (dato secundario, llega después), tendencia semanal y composición.
++    await waitFor(() => expect(screen.getAllByTestId('chart').length).toBeGreaterThanOrEqual(3), WAIT)
++    expect(await screen.findByRole('heading', { name: 'Reposición sugerida' }, WAIT)).toBeInTheDocument()
++  })
++
++  it('Inventario por lote', async () => {
++    renderAt('/inventario')
++    expect(await screen.findByRole('button', { name: /registrar lote/i }, WAIT)).toBeInTheDocument()
++  })
++
++  it('Pronósticos', async () => {
++    renderAt('/pronosticos')
++    expect(await screen.findByRole('button', { name: /ejecutar pronóstico/i }, WAIT)).toBeInTheDocument()
++    expect(await screen.findByText(/filas históricas/, {}, WAIT)).toBeInTheDocument()
++  })
++
++  it('Reposición', async () => {
++    renderAt('/reposicion')
++    expect(await screen.findByText('SKU bajo ROP', {}, WAIT)).toBeInTheDocument()
++  })
++
++  it('Alertas', async () => {
++    renderAt('/alertas')
++    expect(await screen.findByText('Atendidas', {}, WAIT)).toBeInTheDocument()
++  })
++
++  it('Auditoría ML', async () => {
++    renderAt('/auditoria')
++    expect(await screen.findByText('Disponibilidad', {}, WAIT)).toBeInTheDocument()
++    // Las métricas de calidad llegan desde /audit (en demo sí vienen).
++    expect(await screen.findByText('Calidad del software', {}, WAIT)).toBeInTheDocument()
++  })
++})
++
++describe('comportamiento', () => {
++  it('resolver alertas actualiza la lista y el contador de la barra lateral (estado compartido)', async () => {
++    renderAt('/alertas')
++    const buttons = await screen.findAllByRole('button', { name: /marcar atendida/i }, WAIT)
++    const nav = screen.getByRole('link', { name: /alertas/i })
++    const badge = () => within(nav).queryByText(/^\d+$/)
++
++    expect(badge()).not.toBeNull() // hay alertas críticas pendientes
++
++    let remaining = buttons.length
++    while (remaining > 0) {
++      fireEvent.click(screen.getAllByRole('button', { name: /marcar atendida/i })[0])
++      remaining -= 1
++      await waitFor(() =>
++        expect(screen.queryAllByRole('button', { name: /marcar atendida/i })).toHaveLength(remaining),
++      )
++    }
++
++    // Antes el contador leía un arreglo estático y nunca bajaba.
++    await waitFor(() => expect(badge()).toBeNull())
++  })
++
++  it('un rol sin permiso de pronósticos ni órdenes no ve esas secciones (y no las pide)', async () => {
++    renderAt('/', 'Operador de Cámara')
++    expect(await screen.findByRole('heading', { name: 'Lotes críticos' }, WAIT)).toBeInTheDocument()
++    expect(await screen.findByText(/no disponibles para tu rol/i, {}, WAIT)).toBeInTheDocument()
++    expect(screen.queryByRole('heading', { name: 'Reposición sugerida' })).not.toBeInTheDocument()
++  })
++
++  it('el login muestra los perfiles demo solo porque estamos en modo demo', async () => {
++    renderAt('/login', null)
++    expect(await screen.findByText('Bienvenido de nuevo')).toBeInTheDocument()
++    expect(await screen.findByText('Perfil de demostración', {}, WAIT)).toBeInTheDocument()
++    expect(await screen.findByRole('button', { name: /ingresar como administrador/i }, WAIT)).toBeInTheDocument()
++  })
++})
+diff --git a/src/services/api.js b/src/services/api.js
+index 192faae..0a2eb4c 100644
+--- a/src/services/api.js
++++ b/src/services/api.js
+@@ -1,20 +1,20 @@
+ import axios from 'axios'
+-import {
+-  alerts,
+-  getForecast,
+-  inferenceLogs,
+-  lots,
+-  modelComparison,
+-  recommendations,
+-  skus,
+-  users,
+-} from '../data/mockData'
+-
+-const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false'
+-const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1'
++import { API_URL, USE_MOCK } from '../config/env'
++import { withExpiry } from '../lib/inventory'
++
++/**
++ * Capa de servicios: ÚNICO punto por el que la interfaz obtiene datos.
++ *
++ * - Modo real (por defecto): consume la API FastAPI con Axios.
++ * - Modo demo (VITE_USE_MOCK=true): delega en ./mock/mockApi, que se carga con
++ *   importación dinámica. En un build de producción en modo real esa rama es
++ *   código muerto y los datos simulados no se incluyen en el bundle.
++ *
++ * Ninguna página ni componente debe importar `services/mock/*` directamente.
++ */
+ 
+ export const api = axios.create({
+-  baseURL: BASE_URL,
++  baseURL: API_URL,
+   timeout: 8_000,
+   headers: { 'Content-Type': 'application/json' },
+ })
+@@ -25,91 +25,98 @@ api.interceptors.request.use((config) => {
+   return config
+ })
+ 
+-const delay = (ms = 450) => new Promise((resolve) => setTimeout(resolve, ms))
++const loadMock = () => import('./mock/mockApi')
+ 
+-const encodeToken = (payload) =>
+-  `demo.${btoa(unescape(encodeURIComponent(JSON.stringify(payload))))}.signature`
++/* ------------------------------ Autenticación ------------------------------ */
+ 
+ export async function login({ email, password, role }) {
+-  if (USE_MOCK) {
+-    await delay(700)
+-    const user =
+-      users.find((item) => item.email.toLowerCase() === email.toLowerCase()) ||
+-      users.find((item) => item.role === role) ||
+-      users[0]
+-    if (!password || password.length < 4) {
+-      throw new Error('La contraseña debe tener al menos 4 caracteres.')
+-    }
+-    return {
+-      token: encodeToken({ sub: user.id, role: user.role, exp: Date.now() + 86_400_000 }),
+-      user,
+-    }
+-  }
+-
++  if (USE_MOCK) return (await loadMock()).login({ email, password, role })
+   const { data } = await api.post('/auth/login', { email, password })
+   return data
+ }
+ 
++/** Perfiles de demostración para la pantalla de login (vacío fuera del modo demo). */
++export async function fetchDemoUsers() {
++  if (USE_MOCK) return (await loadMock()).demoUsers
++  return []
++}
++
++/* --------------------------------- Panel ---------------------------------- */
++
++export async function fetchDashboard() {
++  if (USE_MOCK) return (await loadMock()).fetchDashboard()
++  const { data } = await api.get('/dashboard')
++  return data
++}
++
++/* -------------------------------- Inventario ------------------------------- */
++
+ export async function fetchInventory() {
+-  if (USE_MOCK) {
+-    await delay(320)
+-    return { skus, lots }
+-  }
+-  const { data } = await api.get('/inventory/skus')
++  const data = USE_MOCK
++    ? await (await loadMock()).fetchInventory()
++    : (await api.get('/inventory/skus')).data
++  // `daysLeft` y `status` se derivan de la fecha de vencimiento (una sola regla).
++  return { ...data, lots: data.lots.map((lot) => withExpiry(lot)) }
++}
++
++export async function createLot(payload) {
++  const lot = USE_MOCK
++    ? await (await loadMock()).createLot(payload)
++    : (await api.post('/inventory/lots', payload)).data
++  return withExpiry(lot)
++}
++
++/* ------------------------------ Modelo / ML ------------------------------- */
++
++export async function fetchModelInfo() {
++  if (USE_MOCK) return (await loadMock()).fetchModelInfo()
++  const { data } = await api.get('/ml/model')
+   return data
+ }
+ 
+ export async function fetchForecast(skuId, horizon = 14) {
+-  if (USE_MOCK) {
+-    await delay(850)
+-    return getForecast(skuId, horizon)
+-  }
++  if (USE_MOCK) return (await loadMock()).fetchForecast(skuId, horizon)
+   const { data } = await api.post('/forecasting/predict', { sku: skuId, horizon })
+   return data
+ }
+ 
++export async function retrainModel() {
++  if (USE_MOCK) return (await loadMock()).retrainModel()
++  const { data } = await api.post('/ml/retrain')
++  return data
++}
++
++export async function fetchAudit() {
++  if (USE_MOCK) return (await loadMock()).fetchAudit()
++  const { data } = await api.get('/audit')
++  return data
++}
++
++/* -------------------------------- Reposición ------------------------------- */
++
+ export async function fetchRecommendations() {
+-  if (USE_MOCK) {
+-    await delay(300)
+-    return recommendations
+-  }
++  if (USE_MOCK) return (await loadMock()).fetchRecommendations()
+   const { data } = await api.get('/orders/suggestions')
+   return data
+ }
+ 
+ export async function approveOrderSuggestions(ids) {
+-  if (USE_MOCK) {
+-    await delay(600)
+-    return { approved: ids, at: new Date().toISOString() }
+-  }
++  if (USE_MOCK) return (await loadMock()).approveOrderSuggestions(ids)
+   const { data } = await api.post('/orders/suggestions/approve', { ids })
+   return data
+ }
+ 
++/* --------------------------------- Alertas -------------------------------- */
++
+ export async function fetchAlerts() {
+-  if (USE_MOCK) {
+-    await delay(250)
+-    return alerts
+-  }
++  if (USE_MOCK) return (await loadMock()).fetchAlerts()
+   const { data } = await api.get('/alerts')
+   return data
+ }
+ 
+-export async function fetchAudit() {
+-  if (USE_MOCK) {
+-    await delay(300)
+-    return { modelComparison, inferenceLogs }
+-  }
+-  const { data } = await api.get('/audit')
+-  return data
+-}
+-
+-export async function retrainModel() {
+-  if (USE_MOCK) {
+-    await delay(1_600)
+-    return { status: 'completed', version: 'xgb-perishable-v1.4.3', at: new Date().toISOString() }
+-  }
+-  const { data } = await api.post('/ml/retrain')
++export async function resolveAlert(id) {
++  if (USE_MOCK) return (await loadMock()).resolveAlert(id)
++  const { data } = await api.post(`/alerts/${encodeURIComponent(id)}/resolve`)
+   return data
+ }
+ 
+diff --git a/src/services/api.test.js b/src/services/api.test.js
+new file mode 100644
+index 0000000..d5df57a
+--- /dev/null
++++ b/src/services/api.test.js
+@@ -0,0 +1,94 @@
++import { describe, expect, it } from 'vitest'
++import { expiryStatus } from '../config/domain'
++import { daysUntil } from '../lib/dates'
++import {
++  createLot,
++  fetchAlerts,
++  fetchAudit,
++  fetchDashboard,
++  fetchDemoUsers,
++  fetchForecast,
++  fetchInventory,
++  fetchModelInfo,
++  fetchRecommendations,
++  login,
++  resolveAlert,
++} from './api'
++
++describe('servicios en modo demo', () => {
++  it('login rechaza correos desconocidos (antes entraba como Administrador)', async () => {
++    await expect(login({ email: 'nadie@ejemplo.pe', password: 'abcd' })).rejects.toThrow(
++      'Credenciales inválidas',
++    )
++  })
++
++  it('login valida la contraseña y devuelve token + usuario', async () => {
++    const [demo] = await fetchDemoUsers()
++    await expect(login({ email: demo.email, password: 'ab' })).rejects.toThrow(/al menos 4/)
++    const session = await login({ email: demo.email, password: demo.demoPassword })
++    expect(session.token).toBeTruthy()
++    expect(session.user.role).toBe(demo.role)
++    expect(session.user).not.toHaveProperty('demoPassword')
++  })
++
++  it('fetchInventory deriva daysLeft y status de la fecha de vencimiento', async () => {
++    const { skus, lots } = await fetchInventory()
++    expect(skus.length).toBeGreaterThan(0)
++    for (const lot of lots) {
++      expect(lot.daysLeft).toBe(daysUntil(lot.expiry))
++      expect(lot.status).toBe(expiryStatus(lot.daysLeft))
++    }
++  })
++
++  it('createLot registra el lote, calcula su estado y rechaza duplicados', async () => {
++    const { skus } = await fetchInventory()
++    const payload = {
++      sku: skus[0].sku,
++      code: 'LT-TEST-01',
++      production: '2026-11-01',
++      expiry: '2026-12-31',
++      quantity: 25,
++      location: 'Cámara A · Rack 1',
++      temperature: -2,
++    }
++    const created = await createLot(payload)
++    expect(created).toMatchObject({ code: 'LT-TEST-01', current: 25, product: skus[0].name })
++    expect(created.status).toBe(expiryStatus(created.daysLeft))
++
++    const { lots } = await fetchInventory()
++    expect(lots.some((lot) => lot.id === created.id)).toBe(true)
++    await expect(createLot(payload)).rejects.toThrow(/Ya existe/)
++    await expect(createLot({ ...payload, sku: 'NO-EXISTE', code: 'X' })).rejects.toThrow(/no existe/)
++  })
++
++  it('resolveAlert quita la alerta de la lista', async () => {
++    const before = await fetchAlerts()
++    expect(before.length).toBeGreaterThan(0)
++    await resolveAlert(before[0].id)
++    const after = await fetchAlerts()
++    expect(after.some((alert) => alert.id === before[0].id)).toBe(false)
++    expect(after).toHaveLength(before.length - 1)
++  })
++
++  it('el contrato de cada endpoint conserva la forma que consume la UI', async () => {
++    const [{ skus }, dashboard, model, audit, orders] = await Promise.all([
++      fetchInventory(),
++      fetchDashboard(),
++      fetchModelInfo(),
++      fetchAudit(),
++      fetchRecommendations(),
++    ])
++    expect(dashboard).toHaveProperty('kpis.fillRate.value')
++    expect(dashboard.weeklyKpis.length).toBeGreaterThan(0)
++    expect(typeof dashboard.updatedAt).toBe('string')
++    expect(model).toMatchObject({ version: expect.any(String), datasetRows: expect.any(Number) })
++    expect(model.comparison.length).toBeGreaterThan(0)
++    expect(audit).toHaveProperty('model.version')
++    expect(audit).toHaveProperty('serverStats.p95Latency')
++    expect(audit.forecastHistory.length).toBeGreaterThan(0)
++    expect(orders[0]).toHaveProperty('suggestedDate')
++
++    const forecast = await fetchForecast(skus[0].sku, 7)
++    expect(forecast.forecast.filter((value) => value !== null)).toHaveLength(7)
++  })
++})
+diff --git a/src/services/mock/mockApi.js b/src/services/mock/mockApi.js
+new file mode 100644
+index 0000000..6c550ed
+--- /dev/null
++++ b/src/services/mock/mockApi.js
+@@ -0,0 +1,141 @@
++/**
++ * Implementación simulada del contrato de la API. SOLO se carga cuando
++ * VITE_USE_MOCK=true (importación dinámica en services/api.js), por lo que no
++ * forma parte del bundle de una compilación en modo real.
++ *
++ * Mantiene un pequeño estado en memoria para que las mutaciones (registrar
++ * lote, resolver alerta) sobrevivan a la navegación dentro de la sesión.
++ */
++import {
++  alerts as seedAlerts,
++  dashboardKpis,
++  forecastHistory,
++  getForecast,
++  inferenceLogs,
++  lots as seedLots,
++  modelComparison,
++  qualityMetrics,
++  recommendations,
++  serverStats,
++  skus,
++  users,
++  weeklyKpis,
++} from './mockData'
++
++// Escala de latencias simuladas (los tests la ponen en 0).
++const DELAY_SCALE = Number(import.meta.env.VITE_MOCK_DELAY_SCALE ?? 1)
++const delay = (ms = 450) =>
++  DELAY_SCALE > 0 ? new Promise((resolve) => setTimeout(resolve, ms * DELAY_SCALE)) : Promise.resolve()
++
++const encodeToken = (payload) =>
++  `demo.${btoa(unescape(encodeURIComponent(JSON.stringify(payload))))}.signature`
++
++const lotStore = [...seedLots]
++const resolvedAlerts = new Set()
++
++const modelInfo = () => ({
++  version: serverStats.modelVersion,
++  lastTraining: serverStats.lastTraining,
++  datasetRows: serverStats.datasetRows,
++  algorithm: 'XGBoost Regressor',
++  split: '70 / 15 / 15 temporal',
++  comparison: modelComparison,
++})
++
++// Contraseña de las cuentas de demostración (solo existe en el chunk del modo demo).
++export const demoUsers = users.map((user) => ({ ...user, demoPassword: 'demo1234' }))
++
++export async function login({ email, password }) {
++  await delay(700)
++  const user = users.find((item) => item.email.toLowerCase() === String(email ?? '').toLowerCase())
++  if (!user) throw new Error('Credenciales inválidas.')
++  if (!password || password.length < 4) {
++    throw new Error('La contraseña debe tener al menos 4 caracteres.')
++  }
++  return {
++    token: encodeToken({ sub: user.id, role: user.role, exp: Date.now() + 86_400_000 }),
++    user,
++  }
++}
++
++export async function fetchDashboard() {
++  await delay(300)
++  return { kpis: dashboardKpis, weeklyKpis, updatedAt: new Date().toISOString() }
++}
++
++export async function fetchModelInfo() {
++  await delay(200)
++  return modelInfo()
++}
++
++export async function fetchInventory() {
++  await delay(320)
++  return { skus, lots: lotStore }
++}
++
++export async function createLot(payload) {
++  await delay(450)
++  const sku = skus.find((item) => item.sku === payload.sku)
++  if (!sku) throw new Error('El SKU seleccionado no existe en el catálogo.')
++  if (lotStore.some((lot) => lot.sku === payload.sku && lot.code === payload.code)) {
++    throw new Error(`Ya existe el lote ${payload.code} para ${payload.sku}.`)
++  }
++  const lot = {
++    id: `LOT-${String(lotStore.length + 1).padStart(3, '0')}-N`,
++    sku: sku.sku,
++    product: sku.name,
++    category: sku.category,
++    code: payload.code,
++    production: payload.production,
++    expiry: payload.expiry,
++    initial: payload.quantity,
++    current: payload.quantity,
++    location: payload.location,
++    temperature: payload.temperature,
++    unit: sku.unit,
++  }
++  lotStore.unshift(lot)
++  return lot
++}
++
++export async function fetchForecast(skuId, horizon = 14) {
++  await delay(850)
++  return getForecast(skuId, horizon)
++}
++
++export async function fetchRecommendations() {
++  await delay(300)
++  return recommendations
++}
++
++export async function approveOrderSuggestions(ids) {
++  await delay(600)
++  return { approved: ids, at: new Date().toISOString() }
++}
++
++export async function fetchAlerts() {
++  await delay(250)
++  return seedAlerts.filter((alert) => !resolvedAlerts.has(alert.id))
++}
++
++export async function resolveAlert(id) {
++  await delay(250)
++  resolvedAlerts.add(id)
++  return { id, resolved: true }
++}
++
++export async function fetchAudit() {
++  await delay(300)
++  return {
++    model: modelInfo(),
++    serverStats,
++    inferenceLogs,
++    forecastHistory,
++    quality: qualityMetrics,
++  }
++}
++
++export async function retrainModel() {
++  await delay(1_600)
++  return { status: 'completed', version: 'xgb-perishable-v1.4.3', at: new Date().toISOString() }
++}
+diff --git a/src/data/mockData.js b/src/services/mock/mockData.js
+similarity index 76%
+rename from src/data/mockData.js
+rename to src/services/mock/mockData.js
+index f2cf53a..5d0a5a7 100644
+--- a/src/data/mockData.js
++++ b/src/services/mock/mockData.js
+@@ -8,55 +8,16 @@
+  * GET /inventory/skus, POST /forecasting/predict, GET /orders/suggestions).
+  */
+ 
+-const DAY = 86_400_000
+-const BASE_DATE = new Date()
+-
+-export const addDays = (days, base = BASE_DATE) =>
+-  new Date(base.getTime() + days * DAY)
+-
+-export const toISODate = (date) => date.toISOString().slice(0, 10)
+-
+-export const formatDate = (value, options = {}) =>
+-  new Intl.DateTimeFormat('es-PE', {
+-    day: '2-digit',
+-    month: 'short',
+-    ...options,
+-  }).format(new Date(value))
+-
+-export const formatLongDate = (value) =>
+-  new Intl.DateTimeFormat('es-PE', {
+-    weekday: 'long',
+-    day: 'numeric',
+-    month: 'long',
+-    year: 'numeric',
+-  }).format(new Date(value))
+-
+-export const formatSoles = (value, decimals = 2) =>
+-  new Intl.NumberFormat('es-PE', {
+-    style: 'currency',
+-    currency: 'PEN',
+-    minimumFractionDigits: decimals,
+-    maximumFractionDigits: decimals,
+-  }).format(value)
+-
+-export const formatNumber = (value, decimals = 0) =>
+-  new Intl.NumberFormat('es-PE', {
+-    minimumFractionDigits: decimals,
+-    maximumFractionDigits: decimals,
+-  }).format(value)
+-
+-export const todayISO = toISODate(BASE_DATE)
++import { expiryStatus } from '../../config/domain'
++import { addDaysISO, todayLocal, weekdayOf } from '../../lib/dates'
++
++// Fecha de referencia de los datos de demostración (día de calendario, zona del negocio).
++const TODAY = todayLocal()
+ 
+ /* ------------------------------------------------------------------ */
+ /* Catálogo y maestros                                                 */
+ /* ------------------------------------------------------------------ */
+ 
+-export const categories = [
+-  { id: 'embutidos', name: 'Embutidos', color: '#0ea5e9', soft: 'bg-sky-50 text-sky-700 ring-sky-200' },
+-  { id: 'lacteos', name: 'Lácteos', color: '#14b8a6', soft: 'bg-teal-50 text-teal-700 ring-teal-200' },
+-  { id: 'carnes', name: 'Carnes frías', color: '#6366f1', soft: 'bg-indigo-50 text-indigo-700 ring-indigo-200' },
+-]
+-
+ export const users = [
+   {
+     id: 'USR-01',
+@@ -92,35 +53,6 @@ export const users = [
+   },
+ ]
+ 
+-export const ROLE_PERMISSIONS = {
+-  Administrador: ['*'],
+-  'Jefe de Almacén': [
+-    'dashboard',
+-    'inventory:read',
+-    'forecast:read',
+-    'orders:read',
+-    'orders:approve',
+-    'alerts',
+-    'audit:read',
+-  ],
+-  'Analista de Compras': [
+-    'dashboard',
+-    'inventory:read',
+-    'inventory:write',
+-    'forecast:read',
+-    'forecast:run',
+-    'orders:read',
+-    'alerts',
+-    'audit:read',
+-  ],
+-  'Operador de Cámara': [
+-    'dashboard',
+-    'inventory:read',
+-    'inventory:write',
+-    'alerts',
+-  ],
+-}
+-
+ /* ------------------------------------------------------------------ */
+ /* SKUs                                                                */
+ /* ------------------------------------------------------------------ */
+@@ -294,7 +226,7 @@ const skuMap = new Map(skuSeed.map((item) => [item.sku, item]))
+ 
+ export const lots = lotSeed.map(([sku, code, initial, current, expiryIn, location], index) => {
+   const product = skuMap.get(sku)
+-  const expiry = addDays(expiryIn)
++  const expiry = addDaysISO(TODAY, expiryIn)
+   const daysLeft = expiryIn
+   return {
+     id: `LOT-${String(index + 1).padStart(3, '0')}`,
+@@ -302,14 +234,14 @@ export const lots = lotSeed.map(([sku, code, initial, current, expiryIn, locatio
+     product: product.name,
+     category: product.category,
+     code,
+-    production: toISODate(addDays(-(28 - index))),
+-    expiry: toISODate(expiry),
++    production: addDaysISO(TODAY, -(28 - index)),
++    expiry,
+     daysLeft,
+     initial,
+     current,
+     location,
+     temperature: product.temperature,
+-    status: daysLeft <= 7 ? 'critical' : daysLeft <= 14 ? 'warning' : 'ok',
++    status: expiryStatus(daysLeft),
+     unit: product.unit,
+   }
+ })
+@@ -333,10 +265,7 @@ export const skus = skuSeed.map((item, index) => {
+   }
+ })
+ 
+-export const skuById = new Map(skus.map((item) => [item.sku, item]))
+-
+-export const categoryMeta = (name) =>
+-  categories.find((category) => category.name === name) || categories[0]
++const skuById = new Map(skus.map((item) => [item.sku, item]))
+ 
+ /* ------------------------------------------------------------------ */
+ /* Series de demanda y pronóstico                                      */
+@@ -347,7 +276,7 @@ const seededNoise = (seed) => {
+   return value - Math.floor(value)
+ }
+ 
+-const isWeekend = (date) => [0, 6].includes(date.getDay())
++const isWeekend = (iso) => [0, 6].includes(weekdayOf(iso))
+ 
+ const demandFor = (sku, date, index, horizonOffset = 0) => {
+   const weekendFactor = isWeekend(date) ? 1.26 : 1
+@@ -381,8 +310,8 @@ export const getForecast = (skuId, horizon = 14, historyDays = 14) => {
+   const upper = []
+ 
+   for (let i = historyDays - 1; i >= 0; i -= 1) {
+-    const date = addDays(-i)
+-    labels.push(toISODate(date))
++    const date = addDaysISO(TODAY, -i)
++    labels.push(date)
+     actual.push(demandFor(sku, date, i + 3))
+     forecast.push(null)
+     lower.push(null)
+@@ -390,9 +319,9 @@ export const getForecast = (skuId, horizon = 14, historyDays = 14) => {
+   }
+ 
+   for (let i = 1; i <= horizon; i += 1) {
+-    const date = addDays(i)
++    const date = addDaysISO(TODAY, i)
+     const value = demandFor(sku, date, i + 40, i)
+-    labels.push(toISODate(date))
++    labels.push(date)
+     actual.push(null)
+     forecast.push(value)
+     lower.push(Math.max(1, Math.round(value * 0.8)))
+@@ -480,25 +409,6 @@ export const weeklyKpis = [
+   { week: 'S-1', fillRate: 94.2, wasteCost: 12_480, stockout: 2.1 },
+ ]
+ 
+-export const categoryStock = categories.map((category) => {
+-  const items = skus.filter((sku) => sku.category === category.name)
+-  const units = items.reduce((sum, sku) => sum + sku.stock, 0)
+-  const value = items.reduce((sum, sku) => sum + sku.stock * sku.cost, 0)
+-  return { ...category, units, value, skus: items.length }
+-})
+-
+-export const inventorySummary = {
+-  lots: lots.length,
+-  units: lots.reduce((sum, lot) => sum + lot.current, 0),
+-  value: lots.reduce((sum, lot) => {
+-    const sku = skuById.get(lot.sku)
+-    return sum + lot.current * sku.cost
+-  }, 0),
+-  critical: lots.filter((lot) => lot.status === 'critical').length,
+-  warning: lots.filter((lot) => lot.status === 'warning').length,
+-  ok: lots.filter((lot) => lot.status === 'ok').length,
+-}
+-
+ const daysOfCover = (sku) => Math.max(0, sku.stock / sku.avgDaily)
+ 
+ export const recommendations = skus
+@@ -522,18 +432,11 @@ export const recommendations = skus
+       unitCost: sku.cost,
+       total: Number((quantity * sku.cost).toFixed(2)),
+       priority: coverage <= 3 ? 'alta' : coverage <= 6 ? 'media' : 'baja',
+-      suggestedDate: toISODate(addDays(coverage <= 3 ? 0 : 1)),
++      suggestedDate: addDaysISO(TODAY, coverage <= 3 ? 0 : 1),
+     }
+   })
+   .sort((a, b) => a.coverage - b.coverage)
+ 
+-export const recommendationSummary = {
+-  count: recommendations.length,
+-  units: recommendations.reduce((sum, item) => sum + item.quantity, 0),
+-  total: recommendations.reduce((sum, item) => sum + item.total, 0),
+-  avgCsl: recommendations.reduce((sum, item) => sum + item.csl, 0) / (recommendations.length || 1),
+-}
+-
+ export const alerts = [
+   ...lots
+     .filter((lot) => lot.status !== 'ok')
+@@ -564,25 +467,18 @@ export const alerts = [
+       sku: sku.sku,
+       lot: '—',
+       detail: `Stock ${sku.stock} ${sku.unit} · ROP ${sku.reorderPoint} · cobertura ${sku.coverage} días`,
+-      date: todayISO,
++      date: TODAY,
+       location: 'Almacén frigorífico',
+     })),
+ ].sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'critical' ? -1 : 1))
+ 
+ /* ------------------------------------------------------------------ */
+-/* Utilidades                                                          */
++/* Calidad del software (DEMO)                                         */
+ /* ------------------------------------------------------------------ */
+-
+-export const expiryMeta = (daysLeft) => {
+-  if (daysLeft <= 7) return { label: 'Crítico', tone: 'critical', color: '#ef4444' }
+-  if (daysLeft <= 14) return { label: 'Por vencer', tone: 'warning', color: '#f59e0b' }
+-  return { label: 'Óptimo', tone: 'ok', color: '#10b981' }
+-}
+-
+-export const getSkuForecastPoint = (skuId, horizon = 7) => {
+-  const { forecast } = getForecast(skuId, horizon)
+-  const values = forecast.filter((value) => value !== null)
+-  return values.reduce((sum, value) => sum + value, 0)
+-}
+-
+-export const totalForecastUnits = getSkuForecastPoint('EMB-001', 14)
++/* Valores ilustrativos solo para el modo demo. En modo real la tarjeta
++   "Calidad del software" se oculta salvo que /audit devuelva `quality`. */
++export const qualityMetrics = [
++  { label: 'Cobertura backend · PyTest', value: 87, target: 85, tone: 'bg-brand-500' },
++  { label: 'Cobertura frontend · Jest', value: 86, target: 85, tone: 'bg-sky-500' },
++  { label: 'Vulnerabilidades críticas OWASP', value: 0, target: 0, tone: 'bg-emerald-500' },
++]
+diff --git a/src/test/global-setup.js b/src/test/global-setup.js
+new file mode 100644
+index 0000000..94d5e4d
+--- /dev/null
++++ b/src/test/global-setup.js
+@@ -0,0 +1,5 @@
++// Zona horaria "del navegador" distinta a la del negocio (America/Lima, UTC-5):
++// si algo dependiera de la zona local del equipo, los tests lo detectarían.
++export default function setup() {
++  process.env.TZ = process.env.TZ || 'Asia/Tokyo'
++}
+diff --git a/src/test/setup.jsx b/src/test/setup.jsx
+new file mode 100644
+index 0000000..29d2fa0
+--- /dev/null
++++ b/src/test/setup.jsx
+@@ -0,0 +1,17 @@
++import '@testing-library/jest-dom/vitest'
++import { cleanup } from '@testing-library/react'
++import { afterEach, vi } from 'vitest'
++
++afterEach(() => {
++  cleanup()
++  // Los tests con @vitest-environment node no tienen DOM ni localStorage.
++  if (typeof localStorage !== 'undefined') localStorage.clear()
++})
++
++// Chart.js necesita <canvas>, que jsdom no implementa: se sustituye por stubs.
++vi.mock('react-chartjs-2', () => {
++  const Stub = ({ data }) => (
++    <div data-testid="chart" data-series={data?.datasets?.length ?? 0} />
++  )
++  return { Line: Stub, Bar: Stub, Doughnut: Stub }
++})
+diff --git a/vite.config.js b/vite.config.js
+index 45e8720..490ed8c 100644
+--- a/vite.config.js
++++ b/vite.config.js
+@@ -1,4 +1,4 @@
+-import { defineConfig } from 'vite'
++import { defineConfig } from 'vitest/config'
+ import react from '@vitejs/plugin-react'
+ 
+ export default defineConfig({
+@@ -7,6 +7,14 @@ export default defineConfig({
+     port: 5173,
+     open: true,
+   },
++  test: {
++    environment: 'jsdom',
++    globals: true,
++    setupFiles: ['./src/test/setup.jsx'],
++    globalSetup: ['./src/test/global-setup.js'],
++    // Los tests corren en modo demo y sin latencias simuladas.
++    env: { VITE_USE_MOCK: 'true', VITE_MOCK_DELAY_SCALE: '0' },
++  },
+   build: {
+     rollupOptions: {
+       output: {
+-- 
+2.43.0
+

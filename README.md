@@ -46,10 +46,7 @@ El frontend es una SPA responsive con navegación protegida por permisos, simula
 # 1. Instalar dependencias
 npm install
 
-# 2. Crear el archivo de variables de entorno (opcional en modo demo)
-copy .env.example .env
-
-# 3. Iniciar el servidor de desarrollo
+# 2. Iniciar el servidor de desarrollo (arranca en modo demo, sin configurar nada)
 npm run dev
 ```
 
@@ -58,7 +55,8 @@ La aplicación queda disponible en `http://localhost:5173`.
 Para generar la versión de producción:
 
 ```bash
-npm run build
+npm run build        # modo real: consume la API (requiere VITE_API_URL)
+npm run build:demo   # modo demo: incluye datos simulados (p. ej. para publicar una demo)
 npm run preview
 ```
 
@@ -133,30 +131,53 @@ RNF considerados en la interfaz: tiempos de carga controlados mediante estados d
 
 ## Modo demo y conexión con FastAPI
 
-Por defecto la aplicación funciona con **datos de demostración locales**, lo que permite evaluar todos los flujos sin backend.
+La interfaz obtiene **todos** sus datos a través de `src/services/api.js`. Ninguna página ni componente
+importa datos simulados directamente (hay una prueba automática que lo verifica).
 
-Variables de entorno (`.env`):
+El modo demo **falla cerrado**: solo se activa con `VITE_USE_MOCK=true` (valor exacto). Cualquier otro valor,
+o no definir la variable, usa la API real.
+
+| Comando | Modo | Origen |
+| --- | --- | --- |
+| `npm run dev` | Demo | `.env.development` (solo desarrollo) |
+| `npm run build` | **API real** | Requiere `VITE_API_URL`; sin ella la app falla de forma visible al iniciar |
+| `npm run build:demo` | Demo | `.env.demo` |
+
+Para desarrollar contra el backend real, crea un `.env.local` (no se versiona):
 
 ```env
+VITE_USE_MOCK=false
 VITE_API_URL=http://localhost:8000/api/v1
-VITE_USE_MOCK=true
 ```
 
-- `VITE_USE_MOCK=true`: usa `src/data/mockData.js` con latencias simuladas.
-- `VITE_USE_MOCK=false`: consume los endpoints reales mediante Axios e incluye el token en `Authorization: Bearer <token>`.
+En modo real el token se envía en `Authorization: Bearer <token>`. En un build real **no se incluyen** los datos
+simulados: viven en un chunk (`mockApi`) que solo existe en builds de demo y se carga bajo demanda.
 
 ## Contrato de API esperado
 
 | Método | Endpoint | Uso |
 | --- | --- | --- |
-| `POST` | `/auth/login` | Inicio de sesión; retorna `{ token, user }` |
-| `GET` | `/inventory/skus` | Catálogo de SKUs y lotes |
+| `POST` | `/auth/login` | Inicio de sesión; retorna `{ token, user }` (`user.permissions` opcional) |
+| `GET` | `/dashboard` | KPIs y serie semanal: `{ kpis, weeklyKpis, updatedAt }` |
+| `GET` | `/inventory/skus` | Catálogo y lotes: `{ skus, lots }` |
+| `POST` | `/inventory/lots` | Registra un lote; retorna el lote creado |
 | `POST` | `/forecasting/predict` | Pronóstico por SKU y horizonte |
+| `GET` | `/ml/model` | Ficha del modelo: `{ version, lastTraining, datasetRows, algorithm?, split?, comparison[] }` |
 | `GET` | `/orders/suggestions` | Sugerencias de reposición |
 | `POST` | `/orders/suggestions/approve` | Aprobación de órdenes |
-| `GET` | `/alerts` | Alertas de vencimiento y stock |
-| `GET` | `/audit` | Métricas del modelo y logs de inferencia |
+| `GET` | `/alerts` | Alertas **activas** de vencimiento y stock |
+| `POST` | `/alerts/{id}/resolve` | Marca una alerta como atendida |
+| `GET` | `/audit` | `{ model, serverStats, inferenceLogs, forecastHistory, quality? }` |
 | `POST` | `/ml/retrain` | Reentrenamiento del modelo |
+
+Notas del contrato:
+
+- Los lotes se envían con `expiry` (`YYYY-MM-DD`). El frontend calcula `daysLeft` y `status` a partir de esa fecha
+  con una única regla (`src/config/domain.js`), por lo que el backend no necesita enviarlos.
+- Las fechas de calendario (`production`, `expiry`, `labels`) son `YYYY-MM-DD` sin zona horaria. "Hoy" se evalúa en
+  `America/Lima` (`src/lib/dates.js`), no en la zona del navegador.
+- `quality` en `/audit` es opcional: si no viene, la tarjeta "Calidad del software" se oculta.
+- Los permisos de la interfaz son solo de experiencia de usuario; el backend debe autorizar cada endpoint.
 
 Ejemplo de solicitud de pronóstico:
 
@@ -189,7 +210,9 @@ ML/
 ├── package.json
 ├── tailwind.config.js
 ├── vite.config.js
-├── .env.example
+├── .env.example            # Plantilla de variables
+├── .env.development        # Solo `npm run dev`: modo demo
+├── .env.demo               # Solo `npm run build:demo`
 ├── shots/                  # Capturas de la interfaz
 └── src/
     ├── main.jsx
@@ -204,15 +227,24 @@ ML/
     │   └── ui/             # Componentes reutilizables
     ├── context/
     │   ├── AuthContext.jsx
-    │   └── ToastContext.jsx
-    ├── data/
-    │   └── mockData.js     # Datos de demostración
+    │   ├── ToastContext.jsx
+    │   └── AlertsContext.jsx   # Alertas compartidas (barra lateral, topbar, página)
+    ├── config/
+    │   ├── env.js              # USE_MOCK (falla cerrado) y API_URL
+    │   ├── domain.js           # Categorías y semáforo de vencimiento (fuente única)
+    │   └── permissions.js      # Permisos por rol (respaldo de la UI)
+    ├── hooks/
+    │   └── useResource.js      # Carga con estados de carga/error/reintento
     ├── lib/
-    │   ├── charts.js
-    │   └── utils.js
-    ├── pages/              # Login, Dashboard, Inventario, etc.
+    │   ├── dates.js            # Fechas independientes de la zona del navegador
+    │   ├── format.js           # Formateo de números y soles
+    │   ├── inventory.js        # Derivados de inventario (daysLeft, resúmenes)
+    │   └── errors.js, charts.js, utils.js
+    ├── pages/                  # Login, Dashboard, Inventario, etc.
+    ├── test/                   # Configuración de Vitest
     └── services/
-        └── api.js          # Capa Axios + conmutador mock
+        ├── api.js              # ÚNICO acceso a datos: Axios o mock (carga dinámica)
+        └── mock/               # Datos y API simulada (solo en builds de demo)
 ```
 
 ## Scripts disponibles
@@ -220,8 +252,11 @@ ML/
 | Comando | Descripción |
 | --- | --- |
 | `npm run dev` | Servidor de desarrollo en `http://localhost:5173` |
-| `npm run build` | Compilación de producción en `dist/` |
+| `npm run build` | Compilación de producción en `dist/` (API real) |
+| `npm run build:demo` | Compilación con datos simulados |
 | `npm run preview` | Previsualización del build de producción |
+| `npm test` | Pruebas (Vitest + Testing Library) |
+| `npm run test:watch` | Pruebas en modo observador |
 
 ## Capturas de pantalla
 
@@ -243,5 +278,7 @@ También se incluyen vistas móviles en `shots/08-mobile-dashboard.png` y `shots
 
 - Los datos, métricas y recomendaciones son **supuestos de trabajo** alineados a la ficha del proyecto; no provienen todavía del backend productivo.
 - La simulación JWT es solo para demostración: el backend real debe firmar y validar los tokens.
-- Los cambios realizados en modo demo (lotes, aprobaciones, alertas y reentrenamiento) se mantienen en memoria de la sesión y no se persisten.
+- Los cambios realizados en modo demo (lotes, alertas resueltas) se mantienen en memoria de la sesión y no se persisten; las aprobaciones de reposición y el reentrenamiento solo se reflejan en la pantalla en curso.
+- Los umbrales de la ventana "Configurar umbrales" de Alertas aún no se aplican a ninguna regla (pendiente de backend).
+- En modo real, la autenticación guarda el token en `localStorage`; para producción se recomienda una cookie `httpOnly`.
 - `npm install` puede reportar vulnerabilidades en dependencias de desarrollo; se recomienda ejecutar `npm audit` y actualizar antes de un despliegue real.

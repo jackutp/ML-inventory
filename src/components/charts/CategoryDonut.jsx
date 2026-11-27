@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { Doughnut } from 'react-chartjs-2'
-import { categoryStock, formatNumber } from '../../data/mockData'
+import { formatNumber } from '../../lib/format'
 
 const centerTextPlugin = {
   id: 'centerText',
@@ -24,7 +24,7 @@ const centerTextPlugin = {
   },
 }
 
-export default function CategoryDonut({ height = 210 }) {
+export default function CategoryDonut({ data: categoryStock, height = 210 }) {
   const total = categoryStock.reduce((sum, category) => sum + category.units, 0)
 
   const data = useMemo(
@@ -41,7 +41,7 @@ export default function CategoryDonut({ height = 210 }) {
         },
       ],
     }),
-    [],
+    [categoryStock],
   )
 
   const options = useMemo(

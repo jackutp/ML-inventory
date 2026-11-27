@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import {
   ArrowRight,
@@ -15,7 +15,9 @@ import {
   TrendingUp,
 } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
-import { users } from '../data/mockData'
+import { useResource } from '../hooks/useResource'
+import { getErrorMessage } from '../lib/errors'
+import { fetchDemoUsers, isMockMode } from '../services/api'
 import { cn } from '../lib/utils'
 import Button from '../components/ui/Button'
 
@@ -32,20 +34,34 @@ export default function Login() {
   const location = useLocation()
   const from = location.state?.from || '/'
 
-  const [profile, setProfile] = useState(users[0].role)
-  const [email, setEmail] = useState(users[0].email)
-  const [password, setPassword] = useState('demo1234')
+  // Perfiles de demostración: solo existen en modo demo (VITE_USE_MOCK=true).
+  const demoUsers = useResource(fetchDemoUsers).data ?? []
+
+  const [profile, setProfile] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
 
-  const selected = useMemo(() => users.find((user) => user.role === profile) || users[0], [profile])
+  // Al cargar los perfiles demo, precarga el primero (sin pisar lo que el usuario ya escribió).
+  useEffect(() => {
+    if (!demoUsers.length) return
+    setProfile((current) => current || demoUsers[0].role)
+    setEmail((current) => current || demoUsers[0].email)
+    setPassword((current) => current || demoUsers[0].demoPassword)
+  }, [demoUsers])
+
+  const selected = useMemo(
+    () => demoUsers.find((user) => user.role === profile) ?? null,
+    [demoUsers, profile],
+  )
 
   if (isAuthenticated) return <Navigate to={from} replace />
 
   const selectProfile = (user) => {
     setProfile(user.role)
     setEmail(user.email)
-    setPassword('demo1234')
+    setPassword(user.demoPassword)
     setError('')
   }
 
@@ -56,7 +72,7 @@ export default function Login() {
       await login({ email, password, role: profile })
       navigate(from, { replace: true })
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message || 'No se pudo iniciar sesión.')
+      setError(getErrorMessage(err, 'No se pudo iniciar sesión.'))
     }
   }
 
@@ -174,12 +190,13 @@ export default function Login() {
             Ingresa con tu cuenta corporativa para gestionar el almacén frigorífico.
           </p>
 
+          {demoUsers.length > 0 && (
           <div className="mt-6">
             <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-ink-400">
               Perfil de demostración
             </p>
             <div className="grid grid-cols-2 gap-2">
-              {users.map((user) => {
+              {demoUsers.map((user) => {
                 const active = user.role === profile
                 return (
                   <button
@@ -216,6 +233,7 @@ export default function Login() {
               })}
             </div>
           </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             <div>
@@ -282,23 +300,25 @@ export default function Login() {
             )}
 
             <Button type="submit" size="lg" loading={loading} className="w-full">
-              Ingresar como {selected.role}
+              {selected ? `Ingresar como ${selected.role}` : 'Ingresar'}
               {!loading && <ArrowRight size={16} />}
             </Button>
           </form>
 
-          <div className="mt-5 flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
-            <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-600" />
-            <p className="text-[11px] leading-relaxed text-ink-500">
-              <span className="font-semibold text-ink-700">Acceso demo:</span> cualquier contraseña de 4 o más
-              caracteres es válida. La sesión se simula con JWT y permisos por rol (RF-01).
-            </p>
-          </div>
+          {isMockMode && (
+            <div className="mt-5 flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+              <ShieldCheck size={16} className="mt-0.5 shrink-0 text-brand-600" />
+              <p className="text-[11px] leading-relaxed text-ink-500">
+                <span className="font-semibold text-ink-700">Acceso demo:</span> cualquier contraseña de 4 o más
+                caracteres es válida. La sesión se simula con JWT y permisos por rol (RF-01).
+              </p>
+            </div>
+          )}
 
           <p className="mt-8 text-center text-[10px] leading-relaxed text-ink-400">
             Al continuar aceptas la política de protección de datos personales.
             <br />
-            Datos de demostración · Arequipa, 2026
+            {isMockMode ? 'Datos de demostración · Arequipa, 2026' : 'Arequipa, 2026'}
           </p>
         </div>
       </section>

@@ -1,6 +1,7 @@
 import { AlertTriangle, ShieldCheck, Timer } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { expiryMeta, formatDate } from '../../data/mockData'
+import { expiryMeta } from '../../config/domain'
+import { formatDate } from '../../lib/dates'
 
 export default function ExpiryBadge({ daysLeft, date, withIcon = true, className }) {
   const meta = expiryMeta(daysLeft)

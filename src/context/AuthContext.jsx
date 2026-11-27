@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useState } from 'react'
 import { login as loginRequest } from '../services/api'
-import { ROLE_PERMISSIONS } from '../data/mockData'
+import { ROLE_PERMISSIONS } from '../config/permissions'
 
 const AuthContext = createContext(null)
 const STORAGE_KEY = 'frio.auth'
@@ -38,7 +38,13 @@ export function AuthProvider({ children }) {
     setSession(null)
   }, [])
 
-  const permissions = session?.user ? ROLE_PERMISSIONS[session.user.role] || [] : []
+  // Permisos de la API (user.permissions) con respaldo por rol. Memoizado para
+  // que `can` sea estable entre renders.
+  const permissions = useMemo(() => {
+    const user = session?.user
+    if (!user) return []
+    return user.permissions ?? ROLE_PERMISSIONS[user.role] ?? []
+  }, [session])
 
   const can = useCallback(
     (permission) => permissions.includes('*') || permissions.includes(permission),
